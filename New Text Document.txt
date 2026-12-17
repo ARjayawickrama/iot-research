@@ -1,0 +1,971 @@
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <math.h>
+
+// ================= WIFI =================
+
+const char* ssid = "11C";
+const char* password = "12345678";
+
+// ================= MPU6050 =================
+
+const int I2C_SDA = 9;
+const int I2C_SCL = 10;
+const uint8_t MPU_ADDR = 0x68;
+
+// ================= FLEX SENSORS =================
+
+const int NUM_FINGERS = 5;
+
+const int FLEX_PINS[NUM_FINGERS] = {4, 5, 6, 7, 8};
+
+const char* FINGER_NAMES[NUM_FINGERS] = {
+  "Thumb", "Index", "Middle", "Ring", "Pinky"
+};
+
+int FLAT_ADC[NUM_FINGERS] = {190, 190, 190, 190, 190};
+int BENT_ADC[NUM_FINGERS] = {170, 170, 170, 170, 170};
+
+// ================= FILTER SETTINGS =================
+
+const float EMA_ALPHA = 0.20f;
+const int NOISE_DEADBAND = 2;
+
+const float MPU_ACC_ALPHA = 0.15f;
+const float MPU_GYRO_ALPHA = 0.15f;
+
+const float ACC_DEADBAND_G = 0.02f;
+const float GYRO_DEADBAND_DPS = 1.0f;
+
+const float DIRECTION_THRESHOLD = 15.0f;
+
+// ================= WEB SERVER =================
+
+WebServer server(80);
+
+int latestRaw[NUM_FINGERS] = {0};
+float filteredRaw[NUM_FINGERS] = {0};
+
+unsigned long lastSampleTime = 0;
+
+// ================= MPU VARIABLES =================
+
+bool mpuConnected = false;
+bool mpuFirstSample = true;
+
+float gyroOffsetX = 0;
+float gyroOffsetY = 0;
+float gyroOffsetZ = 0;
+
+float ax_g = 0, ay_g = 0, az_g = 0;
+float gx_dps = 0, gy_dps = 0, gz_dps = 0;
+
+float roll_deg = 0;
+float pitch_deg = 0;
+
+String handDirection = "CENTER";
+
+// ================= FLEX READING =================
+
+int readFlexAveraged(int pin, int samples = 20) {
+
+  long sum = 0;
+
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delayMicroseconds(120);
+  }
+
+  return (int)(sum / samples);
+}
+
+// ================= MPU RAW READING =================
+
+bool readRawMPU(
+  int16_t &rawAx, int16_t &rawAy, int16_t &rawAz,
+  int16_t &rawGx, int16_t &rawGy, int16_t &rawGz
+) {
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+
+  size_t bytesRead = Wire.requestFrom((int)MPU_ADDR, 14, true);
+
+  if (bytesRead < 14) {
+    return false;
+  }
+
+  rawAx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAz = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  Wire.read();
+  Wire.read();
+
+  rawGx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGz = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  return true;
+}
+
+// ================= GYRO CALIBRATION =================
+
+void calibrateGyro(int samples = 100) {
+
+  long sumGx = 0, sumGy = 0, sumGz = 0;
+  int valid = 0;
+
+  int16_t ax, ay, az, gx, gy, gz;
+
+  Serial.println("Keep MPU6050 STILL...");
+  Serial.println("Gyro Calibration...");
+
+  for (int i = 0; i < samples; i++) {
+
+    if (readRawMPU(ax, ay, az, gx, gy, gz)) {
+      sumGx += gx;
+      sumGy += gy;
+      sumGz += gz;
+      valid++;
+    }
+
+    delay(5);
+  }
+
+  if (valid > 0) {
+    gyroOffsetX = (sumGx / (float)valid) / 131.0f;
+    gyroOffsetY = (sumGy / (float)valid) / 131.0f;
+    gyroOffsetZ = (sumGz / (float)valid) / 131.0f;
+  }
+
+  Serial.println("Calibration Complete!");
+}
+
+// ================= MPU INITIALIZATION =================
+
+bool initMPU6050() {
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+
+  if (Wire.endTransmission(true) != 0) {
+    return false;
+  }
+
+  delay(50);
+
+  // Digital Low Pass Filter
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1A);
+  Wire.write(0x04);
+  Wire.endTransmission(true);
+
+  // Accelerometer +/- 2g
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1C);
+  Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  // Gyroscope +/- 250 degrees/sec
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1B);
+  Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  mpuFirstSample = true;
+
+  calibrateGyro(100);
+
+  return true;
+}
+
+// ================= DIRECTION DETECTION =================
+
+void detectDirection() {
+
+  if (fabs(roll_deg) < DIRECTION_THRESHOLD &&
+      fabs(pitch_deg) < DIRECTION_THRESHOLD) {
+
+    handDirection = "CENTER";
+    return;
+  }
+
+  if (fabs(roll_deg) >= fabs(pitch_deg)) {
+
+    if (roll_deg > DIRECTION_THRESHOLD) {
+      handDirection = "UP";
+    }
+
+    else if (roll_deg < -DIRECTION_THRESHOLD) {
+      handDirection = "DOWN";
+    }
+
+  } else {
+
+    if (pitch_deg > DIRECTION_THRESHOLD) {
+      handDirection = "RIGHT";
+    }
+
+    else if (pitch_deg < -DIRECTION_THRESHOLD) {
+      handDirection = "LEFT";
+    }
+  }
+}
+
+// ================= MPU READING =================
+
+void readMPU6050() {
+
+  int16_t rawAx, rawAy, rawAz;
+  int16_t rawGx, rawGy, rawGz;
+
+  if (!readRawMPU(
+    rawAx, rawAy, rawAz,
+    rawGx, rawGy, rawGz
+  )) {
+    mpuConnected = false;
+    return;
+  }
+
+  mpuConnected = true;
+
+  float instAx = rawAx / 16384.0f;
+  float instAy = rawAy / 16384.0f;
+  float instAz = rawAz / 16384.0f;
+
+  float instGx = (rawGx / 131.0f) - gyroOffsetX;
+  float instGy = (rawGy / 131.0f) - gyroOffsetY;
+  float instGz = (rawGz / 131.0f) - gyroOffsetZ;
+
+  if (mpuFirstSample) {
+
+    ax_g = instAx;
+    ay_g = instAy;
+    az_g = instAz;
+
+    gx_dps = 0;
+    gy_dps = 0;
+    gz_dps = 0;
+
+    mpuFirstSample = false;
+
+  } else {
+
+    if (fabs(instAx - ax_g) >= ACC_DEADBAND_G) {
+      ax_g = MPU_ACC_ALPHA * instAx +
+             (1.0f - MPU_ACC_ALPHA) * ax_g;
+    }
+
+    if (fabs(instAy - ay_g) >= ACC_DEADBAND_G) {
+      ay_g = MPU_ACC_ALPHA * instAy +
+             (1.0f - MPU_ACC_ALPHA) * ay_g;
+    }
+
+    if (fabs(instAz - az_g) >= ACC_DEADBAND_G) {
+      az_g = MPU_ACC_ALPHA * instAz +
+             (1.0f - MPU_ACC_ALPHA) * az_g;
+    }
+
+    float cleanGx =
+      (fabs(instGx) < GYRO_DEADBAND_DPS) ? 0 : instGx;
+
+    float cleanGy =
+      (fabs(instGy) < GYRO_DEADBAND_DPS) ? 0 : instGy;
+
+    float cleanGz =
+      (fabs(instGz) < GYRO_DEADBAND_DPS) ? 0 : instGz;
+
+    gx_dps = MPU_GYRO_ALPHA * cleanGx +
+             (1.0f - MPU_GYRO_ALPHA) * gx_dps;
+
+    gy_dps = MPU_GYRO_ALPHA * cleanGy +
+             (1.0f - MPU_GYRO_ALPHA) * gy_dps;
+
+    gz_dps = MPU_GYRO_ALPHA * cleanGz +
+             (1.0f - MPU_GYRO_ALPHA) * gz_dps;
+
+    if (fabs(gx_dps) < 0.2f) gx_dps = 0;
+    if (fabs(gy_dps) < 0.2f) gy_dps = 0;
+    if (fabs(gz_dps) < 0.2f) gz_dps = 0;
+  }
+
+  // Calculate Roll and Pitch
+
+  roll_deg = atan2(ay_g, az_g) * 180.0f / PI;
+
+  pitch_deg = atan2(
+    -ax_g,
+    sqrt(ay_g * ay_g + az_g * az_g)
+  ) * 180.0f / PI;
+
+  detectDirection();
+}
+
+// ================= WEB DASHBOARD =================
+
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+
+<title>ESP32 Hand Gesture Monitor</title>
+
+<style>
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: Arial, sans-serif;
+  background: #0f172a;
+  color: white;
+  padding: 18px;
+}
+
+.card {
+  background: #1e293b;
+  border: 1px solid #334155;
+  border-radius: 18px;
+  padding: 20px;
+  max-width: 850px;
+  margin: auto;
+}
+
+h2 {
+  text-align: center;
+  margin-bottom: 10px;
+  color: #38bdf8;
+}
+
+.sub {
+  text-align: center;
+  color: #94a3b8;
+  margin-bottom: 20px;
+}
+
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(120px, 1fr));
+  gap: 12px;
+}
+
+.finger-box {
+  background: #0b1120;
+  border: 1px solid #334155;
+  border-radius: 12px;
+  padding: 12px;
+  text-align: center;
+}
+
+.finger-title {
+  color: #38bdf8;
+  font-weight: bold;
+  margin-bottom: 8px;
+}
+
+.pin-tag {
+  color: #94a3b8;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+
+svg {
+  width: 100%;
+  height: 130px;
+}
+
+.val {
+  margin-top: 8px;
+  font-size: 13px;
+  color: #cbd5e1;
+}
+
+.pct {
+  font-size: 20px;
+  font-weight: bold;
+  margin: 8px;
+}
+
+.bar-bg {
+  background: #334155;
+  height: 8px;
+  border-radius: 20px;
+  overflow: hidden;
+}
+
+.bar-fill {
+  background: linear-gradient(90deg, #38bdf8, #f43f5e);
+  height: 100%;
+  width: 0%;
+}
+
+.badge {
+  display: inline-block;
+  margin-top: 10px;
+  padding: 5px 12px;
+  border-radius: 20px;
+  background: #065f46;
+  color: #6ee7b7;
+  font-size: 12px;
+  font-weight: bold;
+}
+
+.badge.bent {
+  background: #991b1b;
+  color: #fca5a5;
+}
+
+.mpu-card {
+  margin-top: 20px;
+  background: #0b1120;
+  border: 1px solid #334155;
+  border-radius: 14px;
+  padding: 16px;
+}
+
+.mpu-title {
+  color: #38bdf8;
+  font-weight: bold;
+  margin-bottom: 15px;
+}
+
+.status {
+  display: inline-block;
+  padding: 5px 12px;
+  border-radius: 20px;
+  background: #065f46;
+  color: #6ee7b7;
+  font-size: 12px;
+}
+
+.offline {
+  background: #991b1b;
+  color: #fca5a5;
+}
+
+.mpu-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 10px;
+}
+
+.mpu-box {
+  background: #1e293b;
+  padding: 12px;
+  border-radius: 10px;
+}
+
+.mpu-label {
+  color: #94a3b8;
+  font-size: 12px;
+  margin-bottom: 8px;
+}
+
+.mpu-line {
+  font-size: 14px;
+  line-height: 1.7;
+  color: white;
+}
+
+.direction {
+  text-align: center;
+  margin-top: 15px;
+  padding: 18px;
+  border-radius: 12px;
+  background: #1e293b;
+  border: 1px solid #38bdf8;
+}
+
+#directionVal {
+  font-size: 28px;
+  color: #38bdf8;
+  font-weight: bold;
+}
+
+</style>
+</head>
+
+<body>
+
+<div class="card">
+
+<h2>ESP32 Hand Gesture Monitor</h2>
+
+<div class="sub" id="pinsSummary">Loading...</div>
+
+<div class="grid" id="fingersGrid"></div>
+
+<div class="mpu-card">
+
+<div class="mpu-title">
+MPU-6050 6-DOF Sensor
+<span class="status offline" id="mpuStatus">CHECKING</span>
+</div>
+
+<div class="mpu-grid">
+
+<div class="mpu-box">
+<div class="mpu-label">Accelerometer (g)</div>
+<div class="mpu-line" id="accelVals">X: -- | Y: -- | Z: --</div>
+</div>
+
+<div class="mpu-box">
+<div class="mpu-label">Gyroscope (°/s)</div>
+<div class="mpu-line" id="gyroVals">X: -- | Y: -- | Z: --</div>
+</div>
+
+<div class="mpu-box">
+<div class="mpu-label">Orientation</div>
+<div class="mpu-line" id="angleVals">Roll: -- | Pitch: --</div>
+</div>
+
+</div>
+
+<div class="direction">
+<div class="mpu-label">HAND DIRECTION</div>
+<div id="directionVal">CENTER</div>
+</div>
+
+</div>
+</div>
+
+<script>
+
+const grid = document.getElementById('fingersGrid');
+const summary = document.getElementById('pinsSummary');
+
+let built = false;
+
+function buildCards(fingers) {
+
+  grid.innerHTML = '';
+
+  const pinList = fingers.map(f => 'GPIO ' + f.pin);
+
+  summary.textContent =
+    'Pins: ' + pinList.join(', ') +
+    ' | I2C SDA: 9 | SCL: 10';
+
+  fingers.forEach((f, i) => {
+
+    const box = document.createElement('div');
+
+    box.className = 'finger-box';
+
+    box.innerHTML = `
+
+      <div class="finger-title">${f.name}</div>
+
+      <div class="pin-tag">PIN ${f.pin}</div>
+
+      <svg viewBox="0 0 120 140">
+
+        <rect x="42" y="102" width="36" height="24"
+        rx="8" fill="#334155"/>
+
+        <circle cx="60" cy="102" r="5"
+        fill="#38bdf8"/>
+
+        <g id="j1_${i}" transform="translate(60,102) rotate(0)">
+
+          <rect x="-7" y="-34" width="14" height="34"
+          rx="6" fill="#475569"/>
+
+          <circle cx="0" cy="-32" r="4"
+          fill="#38bdf8"/>
+
+          <g id="j2_${i}" transform="translate(0,-32) rotate(0)">
+
+            <rect x="-6" y="-28" width="12" height="28"
+            rx="5" fill="#64748b"/>
+
+            <circle cx="0" cy="-26" r="4"
+            fill="#38bdf8"/>
+
+            <g id="j3_${i}" transform="translate(0,-26) rotate(0)">
+
+              <rect x="-5" y="-22" width="10" height="22"
+              rx="5" fill="#94a3b8"/>
+
+            </g>
+          </g>
+        </g>
+      </svg>
+
+      <div class="val">
+        ADC: <strong id="raw_${i}">--</strong>
+      </div>
+
+      <div class="pct" id="pct_${i}">0%</div>
+
+      <div class="bar-bg">
+        <div class="bar-fill" id="bar_${i}"></div>
+      </div>
+
+      <div class="badge" id="badge_${i}">STRAIGHT</div>
+
+    `;
+
+    grid.appendChild(box);
+  });
+
+  built = true;
+}
+
+async function updateSensors() {
+
+  try {
+
+    const res = await fetch('/data', {
+      cache: 'no-store'
+    });
+
+    const data = await res.json();
+
+    if (!built && data.fingers && data.fingers.length > 0) {
+      buildCards(data.fingers);
+    }
+
+    for (let i = 0; i < data.fingers.length; i++) {
+
+      const f = data.fingers[i];
+
+      const pct = Math.max(0, Math.min(100, f.percent));
+
+      const a1 = -(pct / 100) * 45;
+      const a2 = -(pct / 100) * 55;
+      const a3 = -(pct / 100) * 40;
+
+      document.getElementById(`j1_${i}`)
+        .setAttribute('transform',
+          `translate(60,102) rotate(${a1})`);
+
+      document.getElementById(`j2_${i}`)
+        .setAttribute('transform',
+          `translate(0,-32) rotate(${a2})`);
+
+      document.getElementById(`j3_${i}`)
+        .setAttribute('transform',
+          `translate(0,-26) rotate(${a3})`);
+
+      document.getElementById(`raw_${i}`).textContent = f.raw;
+
+      document.getElementById(`pct_${i}`).textContent = pct + '%';
+
+      document.getElementById(`bar_${i}`).style.width = pct + '%';
+
+      const badge = document.getElementById(`badge_${i}`);
+
+      if (pct >= 50) {
+        badge.textContent = 'BENT';
+        badge.classList.add('bent');
+      } else {
+        badge.textContent = 'STRAIGHT';
+        badge.classList.remove('bent');
+      }
+    }
+
+    if (data.mpu) {
+
+      const status = document.getElementById('mpuStatus');
+
+      if (data.mpu.connected) {
+        status.textContent = 'CONNECTED';
+        status.classList.remove('offline');
+      } else {
+        status.textContent = 'DISCONNECTED';
+        status.classList.add('offline');
+      }
+
+      document.getElementById('accelVals').textContent =
+        `X: ${data.mpu.ax.toFixed(2)} | ` +
+        `Y: ${data.mpu.ay.toFixed(2)} | ` +
+        `Z: ${data.mpu.az.toFixed(2)}`;
+
+      document.getElementById('gyroVals').textContent =
+        `X: ${data.mpu.gx.toFixed(1)} | ` +
+        `Y: ${data.mpu.gy.toFixed(1)} | ` +
+        `Z: ${data.mpu.gz.toFixed(1)}`;
+
+      document.getElementById('angleVals').textContent =
+        `Roll: ${data.mpu.roll.toFixed(1)}° | ` +
+        `Pitch: ${data.mpu.pitch.toFixed(1)}°`;
+
+      document.getElementById('directionVal').textContent =
+        data.mpu.direction || 'CENTER';
+    }
+
+  } catch (e) {
+    console.log('Connection error:', e);
+  }
+}
+
+setInterval(updateSensors, 120);
+updateSensors();
+
+</script>
+
+</body>
+</html>
+)rawliteral";
+
+// ================= ROOT PAGE =================
+
+void handleRoot() {
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+// ================= JSON DATA =================
+
+void handleData() {
+
+  String json = "{\"fingers\":[";
+
+  for (int i = 0; i < NUM_FINGERS; i++) {
+
+    int pct = map(
+      latestRaw[i],
+      FLAT_ADC[i],
+      BENT_ADC[i],
+      0,
+      100
+    );
+
+    pct = constrain(pct, 0, 100);
+
+    json += "{\"name\":\"";
+    json += FINGER_NAMES[i];
+
+    json += "\",\"pin\":";
+    json += String(FLEX_PINS[i]);
+
+    json += ",\"raw\":";
+    json += String(latestRaw[i]);
+
+    json += ",\"percent\":";
+    json += String(pct);
+
+    json += "}";
+
+    if (i < NUM_FINGERS - 1) {
+      json += ",";
+    }
+  }
+
+  json += "],\"mpu\":{";
+
+  json += "\"connected\":";
+  json += mpuConnected ? "true" : "false";
+
+  json += ",\"ax\":" + String(ax_g, 3);
+  json += ",\"ay\":" + String(ay_g, 3);
+  json += ",\"az\":" + String(az_g, 3);
+
+  json += ",\"gx\":" + String(gx_dps, 2);
+  json += ",\"gy\":" + String(gy_dps, 2);
+  json += ",\"gz\":" + String(gz_dps, 2);
+
+  json += ",\"roll\":" + String(roll_deg, 2);
+  json += ",\"pitch\":" + String(pitch_deg, 2);
+
+  json += ",\"direction\":\"" + handDirection + "\"";
+
+  json += "}}";
+
+  server.send(200, "application/json", json);
+}
+
+// ================= WIFI =================
+
+void connectWiFi() {
+
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+
+  WiFi.begin(ssid, password);
+
+  Serial.print("Connecting to WiFi: ");
+  Serial.println(ssid);
+
+  unsigned long startAttempt = millis();
+
+  while (
+    WiFi.status() != WL_CONNECTED &&
+    millis() - startAttempt < 20000
+  ) {
+
+    delay(500);
+    Serial.print(".");
+  }
+
+  Serial.println();
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println("WiFi Connected!");
+
+    Serial.print("Dashboard: http://");
+
+    Serial.println(WiFi.localIP());
+
+  } else {
+
+    Serial.println("WiFi Connection Failed!");
+  }
+}
+
+// ================= SETUP =================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(300);
+
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  for (int i = 0; i < NUM_FINGERS; i++) {
+
+    int initVal = readFlexAveraged(FLEX_PINS[i], 20);
+
+    filteredRaw[i] = (float)initVal;
+
+    latestRaw[i] = initVal;
+  }
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  mpuConnected = initMPU6050();
+
+  Serial.println(
+    mpuConnected ?
+    "MPU6050 initialized!" :
+    "MPU6050 NOT FOUND!"
+  );
+
+  connectWiFi();
+
+  server.on("/", handleRoot);
+  server.on("/data", handleData);
+
+  server.begin();
+
+  Serial.println("Web Server Started!");
+}
+
+// ================= MAIN LOOP =================
+
+void loop() {
+
+  server.handleClient();
+
+  if (WiFi.status() != WL_CONNECTED) {
+
+    static unsigned long lastReconnect = 0;
+
+    if (millis() - lastReconnect > 10000) {
+
+      lastReconnect = millis();
+
+      connectWiFi();
+    }
+  }
+
+  unsigned long now = millis();
+
+  if (now - lastSampleTime >= 50) {
+
+    lastSampleTime = now;
+
+    // FLEX SENSORS
+
+    for (int i = 0; i < NUM_FINGERS; i++) {
+
+      int rawSample = readFlexAveraged(FLEX_PINS[i], 20);
+
+      if (
+        abs(rawSample - (int)filteredRaw[i])
+        > NOISE_DEADBAND
+      ) {
+
+        filteredRaw[i] =
+          EMA_ALPHA * rawSample +
+          (1.0f - EMA_ALPHA) * filteredRaw[i];
+      }
+
+      latestRaw[i] = (int)round(filteredRaw[i]);
+
+      Serial.print(FINGER_NAMES[i]);
+      Serial.print(":");
+      Serial.print(latestRaw[i]);
+      Serial.print(" | ");
+    }
+
+    // MPU RECONNECT
+
+    if (!mpuConnected) {
+
+      static unsigned long lastMpuRetry = 0;
+
+      if (now - lastMpuRetry > 2000) {
+
+        lastMpuRetry = now;
+
+        mpuConnected = initMPU6050();
+      }
+    }
+
+    // MPU DATA
+
+    if (mpuConnected) {
+
+      readMPU6050();
+
+      Serial.print("ACC: ");
+
+      Serial.print(ax_g, 2);
+      Serial.print(",");
+      Serial.print(ay_g, 2);
+      Serial.print(",");
+      Serial.print(az_g, 2);
+
+      Serial.print(" | GYRO: ");
+
+      Serial.print(gx_dps, 1);
+      Serial.print(",");
+      Serial.print(gy_dps, 1);
+      Serial.print(",");
+      Serial.print(gz_dps, 1);
+
+      Serial.print(" | ROLL: ");
+      Serial.print(roll_deg, 1);
+
+      Serial.print(" | PITCH: ");
+      Serial.print(pitch_deg, 1);
+
+      Serial.print(" | DIRECTION: ");
+      Serial.print(handDirection);
+    }
+
+    Serial.println();
+  }
+}

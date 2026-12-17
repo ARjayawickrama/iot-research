@@ -1,0 +1,140 @@
+#include <WiFi.h>
+#include <PubSubClient.h>
+
+const char* ssid = "11C";
+const char* password = "12345678";
+
+// Public MQTT Broker (or your own local/HiveMQ broker)
+const char* mqtt_server = "broker.hivemq.com";
+const int mqtt_port = 1883;
+const char* mqtt_topic = "haptic/glove/alert";
+
+// L298N Mini Motor 1 Pins (GPIO 4 = PWM intensity, GPIO 5 = LOW direction)
+const int M1_PWM = 4;
+const int M1_DIR = 5;
+
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+int urgencyToPwm(int urgency) {
+  if (urgency >= 3) return 255; // High urgency: fire alarm, siren
+  if (urgency == 2) return 190; // Medium urgency: horn, speech/name-calling
+  return 130;                   // Low urgency: doorbell, chime
+}
+
+void playHaptic(int category, int urgency) {
+  int pwm = urgencyToPwm(urgency);
+  digitalWrite(M1_DIR, LOW);
+
+  int pulses = 2;
+  int pulseMs = 200;
+  int gapMs = 180;
+
+  if (category == 1) {
+    pulses = 4;
+    pulseMs = 120;
+    gapMs = 140;
+  } else if (category == 2) {
+    pulses = 2;
+    pulseMs = 320;
+    gapMs = 200;
+  } else {
+    pulses = 3;
+    pulseMs = 180;
+    gapMs = 160;
+  }
+
+  for (int i = 0; i < pulses; i++) {
+    analogWrite(M1_PWM, pwm);
+    delay(pulseMs);
+    analogWrite(M1_PWM, 0);
+    if (i < pulses - 1) {
+      delay(gapMs);
+    }
+  }
+}
+
+// Simple integer parser for payload like {"cat":1,"urg":3,"dir":0}
+int extractIntValue(const String& json, const String& key, int defaultVal) {
+  String search = "\"" + key + "\":";
+  int idx = json.indexOf(search);
+  if (idx == -1) return defaultVal;
+  int start = idx + search.length();
+  while (start < (int)json.length() && (json[start] == ' ' || json[start] == ':')) {
+    start++;
+  }
+  String numStr = "";
+  while (start < (int)json.length() && isDigit(json[start])) {
+    numStr += json[start];
+    start++;
+  }
+  return numStr.length() > 0 ? numStr.toInt() : defaultVal;
+}
+
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  String msg = "";
+  for (unsigned int i = 0; i < length; i++) {
+    msg += (char)payload[i];
+  }
+  msg.trim();
+
+  Serial.print("MQTT Received [");
+  Serial.print(topic);
+  Serial.print("]: ");
+  Serial.println(msg);
+
+  int cat = extractIntValue(msg, "cat", 1);
+  int urg = extractIntValue(msg, "urg", 2);
+  int dir = extractIntValue(msg, "dir", 0);
+
+  Serial.printf("Parsed -> CAT:%d, URG:%d, DIR:%d\n", cat, urg, dir);
+  playHaptic(cat, urg);
+}
+
+void reconnectMQTT() {
+  while (!client.connected()) {
+    String clientId = "ESP32_Haptic_" + String(random(0xffff), HEX);
+    Serial.print("Connecting to MQTT broker...");
+    if (client.connect(clientId.c_str())) {
+      Serial.println("connected!");
+      client.subscribe(mqtt_topic);
+      Serial.print("Subscribed to: ");
+      Serial.println(mqtt_topic);
+    } else {
+      Serial.print("failed, rc=");
+      Serial.print(client.state());
+      Serial.println(" retrying in 3s");
+      delay(3000);
+    }
+  }
+}
+
+void setup() {
+  Serial.begin(115200);
+  pinMode(M1_PWM, OUTPUT);
+  pinMode(M1_DIR, OUTPUT);
+  digitalWrite(M1_DIR, LOW);
+  analogWrite(M1_PWM, 0);
+
+  WiFi.begin(ssid, password);
+  Serial.print("Connecting to Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  Serial.print("Wi-Fi connected! IP: ");
+  Serial.println(WiFi.localIP());
+
+  client.setServer(mqtt_server, mqtt_port);
+  client.setCallback(mqttCallback);
+}
+
+void loop() {
+  if (WiFi.status() == WL_CONNECTED) {
+    if (!client.connected()) {
+      reconnectMQTT();
+    }
+    client.loop();
+  }
+}
