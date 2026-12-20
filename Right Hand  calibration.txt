@@ -1,0 +1,1747 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <math.h>
+
+// =====================================================
+//  SIGN GLOVE - RIGHT HAND (sender)
+//  Reads 5 flex sensors + MPU6050, publishes state to
+//  the Left (master) ESP32 over MQTT.
+//  Own dashboard: http://<right-ip>/
+// =====================================================
+
+// ================= WIFI =================
+const char* ssid = "11C";
+const char* password = "12345678";
+
+// ================= MQTT =================
+const char* mqtt_server = "broker.hivemq.com";
+const int mqtt_port = 1883;
+const char* mqtt_client_id = "SignGlove_Right_ESP32";
+const char* TOPIC_RIGHT_STATE = "signglove/right/state";
+
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+Preferences prefs;
+
+// ================= MPU6050 =================
+const int I2C_SDA = 9;
+const int I2C_SCL = 10;
+const uint8_t MPU_ADDR = 0x68;
+
+// ================= FLEX SENSORS =================
+// Order: Pinky, Ring, Middle, Index, Thumb
+const int NUM_FINGERS = 5;
+const int FLEX_PINS[NUM_FINGERS] = {4, 5, 6, 7, 8};
+
+const char* FINGER_NAMES[NUM_FINGERS] = {
+  "Pinky", "Ring", "Middle", "Index", "Thumb"
+};
+
+int FLAT_ADC[NUM_FINGERS] = {190, 190, 190, 190, 230};
+int BENT_ADC[NUM_FINGERS] = {170, 170, 170, 170, 200};
+
+const int BENT_ON_THRESHOLD = 60;
+const int BENT_OFF_THRESHOLD = 40;
+
+// ================= FILTERS =================
+const float EMA_ALPHA = 0.20f;
+const int NOISE_DEADBAND = 2;
+const float MPU_ACC_ALPHA = 0.15f;
+const float MPU_GYRO_ALPHA = 0.15f;
+const float ACC_DEADBAND_G = 0.02f;
+const float GYRO_DEADBAND_DPS = 1.0f;
+const float DIR_SWITCH_MARGIN_DEG = 4.0f;
+
+// ================= MPU DIRECTION CALIBRATION =================
+// Order: 0=CENTER, 1=UP, 2=DOWN, 3=LEFT, 4=RIGHT
+const int NUM_DIRS = 5;
+
+const char* DIR_NAMES[NUM_DIRS] = {
+  "CENTER", "UP", "DOWN", "LEFT", "RIGHT"
+};
+
+const float DEFAULT_REF_ROLL[NUM_DIRS] = {
+  0.0f, 45.0f, -45.0f, 0.0f, 0.0f
+};
+
+const float DEFAULT_REF_PITCH[NUM_DIRS] = {
+  0.0f, 0.0f, 0.0f, -45.0f, 45.0f
+};
+
+float mpuRefRoll[NUM_DIRS] = {
+  0.0f, 45.0f, -45.0f, 0.0f, 0.0f
+};
+
+float mpuRefPitch[NUM_DIRS] = {
+  0.0f, 0.0f, 0.0f, -45.0f, 45.0f
+};
+
+bool mpuRefDone[NUM_DIRS] = {
+  false, false, false, false, false
+};
+
+// ================= SERVER & STATE =================
+WebServer server(80);
+
+int latestRaw[NUM_FINGERS] = {0};
+float filteredRaw[NUM_FINGERS] = {0};
+int latestPercent[NUM_FINGERS] = {0};
+bool bentState[NUM_FINGERS] = {false};
+
+String rightMessage = "";
+
+unsigned long lastSampleTime = 0;
+unsigned long lastPublishTime = 0;
+unsigned long lastMqttRetry = 0;
+
+const unsigned long PUBLISH_INTERVAL_MS = 100;
+
+// ================= MPU STATE =================
+bool mpuConnected = false;
+bool mpuFirstSample = true;
+
+float gyroOffsetX = 0;
+float gyroOffsetY = 0;
+float gyroOffsetZ = 0;
+
+float ax_g = 0;
+float ay_g = 0;
+float az_g = 0;
+
+float gx_dps = 0;
+float gy_dps = 0;
+float gz_dps = 0;
+
+float roll_deg = 0;
+float pitch_deg = 0;
+
+String handDirection = "CENTER";
+
+// ================= HELPERS =================
+
+int readFlexAveraged(int pin, int samples = 25) {
+  long sum = 0;
+
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delayMicroseconds(120);
+  }
+
+  return (int)(sum / samples);
+}
+
+int flexToPercent(int rawVal, int flatVal, int bentVal) {
+  if (bentVal == flatVal) return 0;
+
+  long num = (long)(rawVal - flatVal) * 100L;
+  long den = (long)(bentVal - flatVal);
+
+  return constrain((int)(num / den), 0, 100);
+}
+
+bool updateBentHysteresis(bool prevBent, int pct) {
+  if (prevBent) {
+    return (pct > BENT_OFF_THRESHOLD);
+  }
+
+  return (pct >= BENT_ON_THRESHOLD);
+}
+
+void parseIntCsv(const String& s, int outArr[5]) {
+  int idx = 0;
+  int start = 0;
+
+  while (idx < NUM_FINGERS && start < (int)s.length()) {
+    int comma = s.indexOf(',', start);
+
+    String part = (comma == -1)
+                    ? s.substring(start)
+                    : s.substring(start, comma);
+
+    outArr[idx] = part.toInt();
+
+    idx++;
+
+    if (comma == -1) break;
+
+    start = comma + 1;
+  }
+}
+
+void parseFloatCsv(const String& s, float outArr[5]) {
+  int idx = 0;
+  int start = 0;
+
+  while (idx < 5 && start < (int)s.length()) {
+    int comma = s.indexOf(',', start);
+
+    String part = (comma == -1)
+                    ? s.substring(start)
+                    : s.substring(start, comma);
+
+    outArr[idx] = part.toFloat();
+
+    idx++;
+
+    if (comma == -1) break;
+
+    start = comma + 1;
+  }
+}
+
+String arrayToCsv(const int arr[5]) {
+  String out = "";
+
+  for (int i = 0; i < 5; i++) {
+    out += String(arr[i]);
+
+    if (i < 4) out += ",";
+  }
+
+  return out;
+}
+
+String boolArrayToCsv(const bool arr[5]) {
+  String out = "";
+
+  for (int i = 0; i < 5; i++) {
+    out += arr[i] ? "1" : "0";
+
+    if (i < 4) out += ",";
+  }
+
+  return out;
+}
+
+String floatArrayToCsv(const float arr[5]) {
+  String out = "";
+
+  for (int i = 0; i < 5; i++) {
+    out += String(arr[i], 2);
+
+    if (i < 4) out += ",";
+  }
+
+  return out;
+}
+
+String jsonEscape(const String& s) {
+  String out = s;
+
+  out.replace("\\", "\\\\");
+  out.replace("\"", "\\\"");
+
+  return out;
+}
+
+// ================= GESTURE DETECTION =================
+// F[0] = Pinky
+// F[1] = Ring
+// F[2] = Middle
+// F[3] = Index
+// F[4] = Thumb
+
+String classifySingleFallback(const bool F[5]) {
+
+  // Thumb + Index bent
+  if (F[4] && F[3] && !F[2] && !F[1] && !F[0]) {
+    return "anju";
+  }
+
+  // Thumb + Middle bent
+  if (F[4] && !F[3] && F[2] && !F[1] && !F[0]) {
+    return "you go";
+  }
+
+  // Pinky bent
+  if (!F[4] && !F[3] && !F[2] && !F[1] && F[0]) {
+    return "mata beheth denna";
+  }
+
+  return "";
+}
+
+void detectGestureMessage() {
+
+  for (int i = 0; i < NUM_FINGERS; i++) {
+
+    int pct = flexToPercent(
+      latestRaw[i],
+      FLAT_ADC[i],
+      BENT_ADC[i]
+    );
+
+    latestPercent[i] = pct;
+
+    bentState[i] = updateBentHysteresis(
+      bentState[i],
+      pct
+    );
+  }
+
+  rightMessage = classifySingleFallback(bentState);
+}
+
+// ================= NVS CALIBRATION =================
+
+void saveCalibrationNVS() {
+
+  prefs.begin("cal_rgt_v2", false);
+
+  prefs.putBytes("flat", FLAT_ADC, sizeof(FLAT_ADC));
+  prefs.putBytes("bent", BENT_ADC, sizeof(BENT_ADC));
+
+  prefs.putBytes("m_roll", mpuRefRoll, sizeof(mpuRefRoll));
+  prefs.putBytes("m_pitch", mpuRefPitch, sizeof(mpuRefPitch));
+  prefs.putBytes("m_done", mpuRefDone, sizeof(mpuRefDone));
+
+  prefs.putBool("valid", true);
+
+  prefs.end();
+}
+
+void loadCalibrationNVS() {
+
+  prefs.begin("cal_rgt_v2", true);
+
+  if (prefs.getBool("valid", false)) {
+
+    prefs.getBytes("flat", FLAT_ADC, sizeof(FLAT_ADC));
+    prefs.getBytes("bent", BENT_ADC, sizeof(BENT_ADC));
+
+    if (
+      prefs.getBytesLength("m_roll") == sizeof(mpuRefRoll) &&
+      prefs.getBytesLength("m_pitch") == sizeof(mpuRefPitch) &&
+      prefs.getBytesLength("m_done") == sizeof(mpuRefDone)
+    ) {
+
+      prefs.getBytes("m_roll", mpuRefRoll, sizeof(mpuRefRoll));
+      prefs.getBytes("m_pitch", mpuRefPitch, sizeof(mpuRefPitch));
+      prefs.getBytes("m_done", mpuRefDone, sizeof(mpuRefDone));
+    }
+
+    Serial.println("Right-hand calibration loaded from NVS.");
+  }
+
+  prefs.end();
+}
+
+// ================= MPU6050 =================
+
+bool readRawMPU(
+  int16_t &rawAx,
+  int16_t &rawAy,
+  int16_t &rawAz,
+  int16_t &rawGx,
+  int16_t &rawGy,
+  int16_t &rawGz
+) {
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+
+  if (Wire.endTransmission(false) != 0) {
+    return false;
+  }
+
+  if (Wire.requestFrom((int)MPU_ADDR, 14, true) < 14) {
+    return false;
+  }
+
+  rawAx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAz = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  Wire.read();
+  Wire.read();
+
+  rawGx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGz = (int16_t)((Wire.read() << 8) | Wire.read());
+
+  return true;
+}
+
+void calibrateGyro(int samples = 100) {
+
+  long sumGx = 0;
+  long sumGy = 0;
+  long sumGz = 0;
+
+  int valid = 0;
+
+  int16_t ax, ay, az, gx, gy, gz;
+
+  for (int i = 0; i < samples; i++) {
+
+    if (readRawMPU(ax, ay, az, gx, gy, gz)) {
+
+      sumGx += gx;
+      sumGy += gy;
+      sumGz += gz;
+
+      valid++;
+    }
+
+    delay(5);
+  }
+
+  if (valid > 0) {
+
+    gyroOffsetX = (sumGx / (float)valid) / 131.0f;
+    gyroOffsetY = (sumGy / (float)valid) / 131.0f;
+    gyroOffsetZ = (sumGz / (float)valid) / 131.0f;
+  }
+}
+
+bool initMPU6050() {
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+
+  if (Wire.endTransmission(true) != 0) {
+    return false;
+  }
+
+  delay(50);
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1A);
+  Wire.write(0x04);
+  Wire.endTransmission(true);
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1C);
+  Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x1B);
+  Wire.write(0x00);
+  Wire.endTransmission(true);
+
+  mpuFirstSample = true;
+
+  calibrateGyro(100);
+
+  return true;
+}
+
+float angDiff(float a, float b) {
+
+  float d = fmodf(a - b, 360.0f);
+
+  if (d > 180.0f) d -= 360.0f;
+  if (d < -180.0f) d += 360.0f;
+
+  return d;
+}
+
+void detectDirection() {
+
+  int best = 0;
+  int cur = -1;
+
+  float bestD = 1e9f;
+  float curD = 1e9f;
+
+  for (int i = 0; i < NUM_DIRS; i++) {
+
+    float dr = angDiff(roll_deg, mpuRefRoll[i]);
+    float dp = angDiff(pitch_deg, mpuRefPitch[i]);
+
+    float d = sqrtf(dr * dr + dp * dp);
+
+    if (d < bestD) {
+      bestD = d;
+      best = i;
+    }
+
+    if (handDirection == DIR_NAMES[i]) {
+      cur = i;
+      curD = d;
+    }
+  }
+
+  if (cur < 0 || bestD + DIR_SWITCH_MARGIN_DEG < curD) {
+    handDirection = DIR_NAMES[best];
+  }
+}
+
+void readMPU6050() {
+
+  int16_t rawAx, rawAy, rawAz;
+  int16_t rawGx, rawGy, rawGz;
+
+  if (!readRawMPU(rawAx, rawAy, rawAz, rawGx, rawGy, rawGz)) {
+    mpuConnected = false;
+    return;
+  }
+
+  mpuConnected = true;
+
+  float instAx = rawAx / 16384.0f;
+  float instAy = rawAy / 16384.0f;
+  float instAz = rawAz / 16384.0f;
+
+  float instGx = (rawGx / 131.0f) - gyroOffsetX;
+  float instGy = (rawGy / 131.0f) - gyroOffsetY;
+  float instGz = (rawGz / 131.0f) - gyroOffsetZ;
+
+  if (mpuFirstSample) {
+
+    ax_g = instAx;
+    ay_g = instAy;
+    az_g = instAz;
+
+    gx_dps = 0;
+    gy_dps = 0;
+    gz_dps = 0;
+
+    mpuFirstSample = false;
+
+  } else {
+
+    if (fabs(instAx - ax_g) >= ACC_DEADBAND_G) {
+      ax_g = MPU_ACC_ALPHA * instAx + (1 - MPU_ACC_ALPHA) * ax_g;
+    }
+
+    if (fabs(instAy - ay_g) >= ACC_DEADBAND_G) {
+      ay_g = MPU_ACC_ALPHA * instAy + (1 - MPU_ACC_ALPHA) * ay_g;
+    }
+
+    if (fabs(instAz - az_g) >= ACC_DEADBAND_G) {
+      az_g = MPU_ACC_ALPHA * instAz + (1 - MPU_ACC_ALPHA) * az_g;
+    }
+
+    float cleanGx = (fabs(instGx) < GYRO_DEADBAND_DPS) ? 0 : instGx;
+    float cleanGy = (fabs(instGy) < GYRO_DEADBAND_DPS) ? 0 : instGy;
+    float cleanGz = (fabs(instGz) < GYRO_DEADBAND_DPS) ? 0 : instGz;
+
+    gx_dps = MPU_GYRO_ALPHA * cleanGx + (1 - MPU_GYRO_ALPHA) * gx_dps;
+    gy_dps = MPU_GYRO_ALPHA * cleanGy + (1 - MPU_GYRO_ALPHA) * gy_dps;
+    gz_dps = MPU_GYRO_ALPHA * cleanGz + (1 - MPU_GYRO_ALPHA) * gz_dps;
+  }
+
+  float denom = sqrt(ay_g * ay_g + az_g * az_g);
+
+  if (denom >= 0.0001f) {
+
+    roll_deg = atan2(ay_g, az_g) * 180.0f / PI;
+    pitch_deg = atan2(-ax_g, denom) * 180.0f / PI;
+
+    detectDirection();
+  }
+}
+
+int dirIndexFromName(const String& name) {
+
+  for (int i = 0; i < NUM_DIRS; i++) {
+
+    if (name.equalsIgnoreCase(DIR_NAMES[i])) {
+      return i;
+    }
+  }
+
+  return -1;
+}
+
+bool captureMpuReference(int idx) {
+
+  if (idx < 0 || idx >= NUM_DIRS || !mpuConnected) {
+    return false;
+  }
+
+  float sRollS = 0;
+  float sRollC = 0;
+  float sPitchS = 0;
+  float sPitchC = 0;
+
+  int n = 0;
+
+  for (int i = 0; i < 30; i++) {
+
+    readMPU6050();
+
+    if (mpuConnected) {
+
+      float rr = roll_deg * PI / 180.0f;
+      float pp = pitch_deg * PI / 180.0f;
+
+      sRollS += sinf(rr);
+      sRollC += cosf(rr);
+
+      sPitchS += sinf(pp);
+      sPitchC += cosf(pp);
+
+      n++;
+    }
+
+    delay(20);
+  }
+
+  if (n == 0) {
+    return false;
+  }
+
+  mpuRefRoll[idx] = atan2f(sRollS, sRollC) * 180.0f / PI;
+  mpuRefPitch[idx] = atan2f(sPitchS, sPitchC) * 180.0f / PI;
+
+  mpuRefDone[idx] = true;
+
+  saveCalibrationNVS();
+
+  return true;
+}
+
+void resetMpuReferences() {
+
+  for (int i = 0; i < NUM_DIRS; i++) {
+
+    mpuRefRoll[i] = DEFAULT_REF_ROLL[i];
+    mpuRefPitch[i] = DEFAULT_REF_PITCH[i];
+
+    mpuRefDone[i] = false;
+  }
+
+  saveCalibrationNVS();
+}
+
+// ================= MQTT =================
+
+void ensureMqttConnected() {
+
+  if (WiFi.status() != WL_CONNECTED || mqttClient.connected()) {
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (now - lastMqttRetry < 3000 && lastMqttRetry != 0) {
+    return;
+  }
+
+  lastMqttRetry = now;
+
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setBufferSize(512);
+
+  mqttClient.connect(mqtt_client_id);
+}
+
+// Payload order: Pinky, Ring, Middle, Index, Thumb
+void publishState() {
+
+  if (!mqttClient.connected()) {
+    return;
+  }
+
+  String p = "{\"f\":\"" + boolArrayToCsv(bentState) + "\"" +
+             ",\"raw\":\"" + arrayToCsv(latestRaw) + "\"" +
+             ",\"dir\":\"" + handDirection + "\"" +
+             ",\"msg\":\"" + jsonEscape(rightMessage) + "\"}";
+
+  mqttClient.publish(TOPIC_RIGHT_STATE, p.c_str());
+}
+
+// ================= WEB DASHBOARD =================
+
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Right Hand - Calibration & Monitor</title>
+
+<style>
+body {
+  font-family: Arial;
+  background: #0f172a;
+  color: #fff;
+  padding: 16px;
+}
+
+.card {
+  max-width: 960px;
+  margin: auto;
+  background: #1e293b;
+  border-radius: 14px;
+  padding: 18px;
+  animation: fadeUp .6s ease both;
+}
+
+h3 {
+  animation: fadeUp .6s ease .15s both;
+}
+
+.msg {
+  text-align: center;
+  padding: 14px;
+  border-radius: 10px;
+  background: #052e16;
+  border: 2px solid #22c55e;
+  font-size: 28px;
+  font-weight: bold;
+  color: #4ade80;
+  margin-bottom: 14px;
+  animation: glow 2.4s ease-in-out infinite;
+}
+
+.msg.pop {
+  animation: pop .45s ease, glow 2.4s ease-in-out .45s infinite;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: 14px;
+  font-size: 13px;
+  animation: fadeUp .6s ease .25s both;
+}
+
+th, td {
+  border: 1px solid #334155;
+  padding: 6px;
+  text-align: center;
+}
+
+tbody tr {
+  transition: background .2s;
+}
+
+tbody tr:hover {
+  background: #273449;
+}
+
+input {
+  width: 64px;
+  background: #0b1120;
+  color: #fff;
+  border: 1px solid #475569;
+  border-radius: 4px;
+  padding: 3px;
+  text-align: center;
+  transition: border-color .2s, box-shadow .2s;
+}
+
+input:focus {
+  outline: none;
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 3px rgba(56,189,248,.25);
+}
+
+button {
+  background: #2563eb;
+  color: #fff;
+  border: none;
+  padding: 8px 12px;
+  border-radius: 8px;
+  cursor: pointer;
+  margin: 3px;
+  transition: transform .15s, filter .15s, box-shadow .15s;
+}
+
+button:hover {
+  transform: translateY(-2px);
+  filter: brightness(1.15);
+  box-shadow: 0 6px 14px rgba(0,0,0,.35);
+}
+
+button:active {
+  transform: scale(.95);
+}
+
+button:disabled {
+  opacity: .6;
+  cursor: wait;
+  transform: none;
+}
+
+button.sec {
+  background: #0f766e;
+}
+
+button.warn {
+  background: #b45309;
+}
+
+button.small {
+  padding: 4px 10px;
+  font-size: 12px;
+  margin: 0;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.row button {
+  animation: fadeUp .5s ease both;
+}
+
+.bar {
+  height: 8px;
+  min-width: 70px;
+  background: #0b1120;
+  border-radius: 6px;
+  overflow: hidden;
+  margin-top: 4px;
+}
+
+.bar > i {
+  display: block;
+  height: 100%;
+  width: 0;
+  border-radius: 6px;
+  background: #22c55e;
+  transition: width .3s ease, background-color .3s ease;
+}
+
+.badge {
+  display: inline-block;
+  min-width: 48px;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: bold;
+  transition: background-color .25s, color .25s, transform .25s;
+}
+
+.badge.off {
+  background: #334155;
+  color: #94a3b8;
+}
+
+.badge.on {
+  background: #16a34a;
+  color: #fff;
+  transform: scale(1.1);
+}
+
+.badge.def {
+  background: #78350f;
+  color: #fde68a;
+}
+
+.flash {
+  animation: flash .6s ease;
+}
+
+.mpuTop {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 18px;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 12px;
+}
+
+.pad {
+  display: grid;
+  grid-template-columns: repeat(3, 56px);
+  grid-template-rows: repeat(3, 56px);
+  gap: 6px;
+}
+
+.pad div {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 12px;
+  background: #0b1120;
+  border: 1px solid #334155;
+  font-size: 22px;
+  color: #64748b;
+  transition: background-color .25s, color .25s, transform .25s, box-shadow .25s;
+}
+
+.pad div.blank {
+  background: transparent;
+  border: none;
+}
+
+.pad div.act {
+  background: #16a34a;
+  color: #fff;
+  transform: scale(1.12);
+  box-shadow: 0 0 16px rgba(34,197,94,.5);
+}
+
+.mpuInfo {
+  min-width: 220px;
+  line-height: 1.8;
+}
+
+.mpuInfo b {
+  color: #38bdf8;
+}
+
+.hint {
+  font-size: 12px;
+  color: #94a3b8;
+  margin: 4px 0 10px;
+}
+
+@keyframes fadeUp {
+  from {
+    opacity: 0;
+    transform: translateY(16px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+@keyframes pop {
+  0% {
+    transform: scale(.92);
+    opacity: .4;
+  }
+  60% {
+    transform: scale(1.05);
+  }
+  100% {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+
+@keyframes glow {
+  0%,100% {
+    box-shadow: 0 0 0 0 rgba(34,197,94,.45);
+  }
+  50% {
+    box-shadow: 0 0 18px 4px rgba(34,197,94,.3);
+  }
+}
+
+@keyframes flash {
+  from {
+    background: #3b4a63;
+  }
+  to {
+    background: transparent;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+  }
+}
+</style>
+</head>
+
+<body>
+
+<div class="card">
+
+  <div class="msg" id="msg">--</div>
+
+  <div class="row">
+    <button onclick="cap('flat')">Capture FLAT</button>
+    <button onclick="cap('bent')">Capture BENT</button>
+    <button class="sec" onclick="saveCal()">Save Calibration</button>
+
+    <a href="/download/h">
+      <button class="sec" type="button">Download calibration_data.h</button>
+    </a>
+
+    <a href="/download/json">
+      <button class="sec" type="button">Download JSON</button>
+    </a>
+  </div>
+
+  <div class="hint">
+    MQTT to Left hand:
+    <span class="badge off" id="mqttConn">--</span>
+  </div>
+
+  <h3>Right Hand (R0=Pinky, R1=Ring, R2=Middle, R3=Index, R4=Thumb)</h3>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Finger</th>
+        <th>Raw</th>
+        <th>%</th>
+        <th>Bent</th>
+        <th>FLAT</th>
+        <th>BENT</th>
+      </tr>
+    </thead>
+    <tbody id="rows"></tbody>
+  </table>
+
+  <h3>MPU6050 Direction Calibration (Right Hand)</h3>
+
+  <div class="mpuTop">
+
+    <div class="pad">
+      <div class="blank"></div>
+      <div id="padUP">&#9650;</div>
+      <div class="blank"></div>
+
+      <div id="padLEFT">&#9664;</div>
+      <div id="padCENTER">&#9679;</div>
+      <div id="padRIGHT">&#9654;</div>
+
+      <div class="blank"></div>
+      <div id="padDOWN">&#9660;</div>
+      <div class="blank"></div>
+    </div>
+
+    <div class="mpuInfo">
+      MPU:
+      <span class="badge off" id="mpuConn">--</span>
+      <br>
+
+      Roll:
+      <b id="mroll">0.0</b>&deg;
+      <br>
+
+      Pitch:
+      <b id="mpitch">0.0</b>&deg;
+      <br>
+
+      Direction:
+      <b id="mdir">CENTER</b>
+    </div>
+
+  </div>
+
+  <div class="hint">
+    Hand eka direction ekata dala hold karala "Capture" press karanna.
+    Capture karapu ewa automatically save wenawa.
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th>Direction</th>
+        <th>Ref Roll (&deg;)</th>
+        <th>Ref Pitch (&deg;)</th>
+        <th>Status</th>
+        <th>Action</th>
+      </tr>
+    </thead>
+    <tbody id="mRows"></tbody>
+  </table>
+
+  <div class="row">
+    <button class="warn" onclick="resetMpu(this)">
+      Reset MPU to defaults
+    </button>
+  </div>
+
+</div>
+
+<script>
+
+const names = [
+  "Pinky",
+  "Ring",
+  "Middle",
+  "Index",
+  "Thumb"
+];
+
+const dirs = [
+  "CENTER",
+  "UP",
+  "DOWN",
+  "LEFT",
+  "RIGHT"
+];
+
+let cal = {
+  flat: [190,190,190,190,230],
+  bent: [170,170,170,170,200]
+};
+
+let mcal = {
+  r: [0,45,-45,0,0],
+  p: [0,0,0,-45,45],
+  done: [0,0,0,0,0]
+};
+
+let initDone = false;
+let mpuInit = false;
+let lastMsg = null;
+
+function buildTable() {
+
+  let h = "";
+
+  for (let i = 0; i < 5; i++) {
+
+    h += `<tr>
+      <td>${names[i]}</td>
+      <td id="raw${i}">0</td>
+
+      <td>
+        <span id="pct${i}">0%</span>
+        <div class="bar">
+          <i id="bar${i}"></i>
+        </div>
+      </td>
+
+      <td>
+        <span class="badge off" id="b${i}">OPEN</span>
+      </td>
+
+      <td>
+        <input id="f${i}" value="${cal.flat[i]}">
+      </td>
+
+      <td>
+        <input id="be${i}" value="${cal.bent[i]}">
+      </td>
+    </tr>`;
+  }
+
+  document.getElementById("rows").innerHTML = h;
+
+  initDone = true;
+}
+
+function buildMpuTable() {
+
+  let h = "";
+
+  for (let i = 0; i < 5; i++) {
+
+    h += `<tr>
+      <td><b>${dirs[i]}</b></td>
+
+      <td>
+        <input id="mr${i}" value="${(+mcal.r[i]).toFixed(1)}">
+      </td>
+
+      <td>
+        <input id="mp${i}" value="${(+mcal.p[i]).toFixed(1)}">
+      </td>
+
+      <td>
+        <span class="badge ${mcal.done[i] ? 'on' : 'def'}">
+          ${mcal.done[i] ? 'CAPTURED' : 'DEFAULT'}
+        </span>
+      </td>
+
+      <td>
+        <button class="small" onclick="capMpu('${dirs[i]}', this)">
+          Capture
+        </button>
+      </td>
+    </tr>`;
+  }
+
+  document.getElementById("mRows").innerHTML = h;
+
+  mpuInit = true;
+}
+
+function readInputs() {
+
+  for (let i = 0; i < 5; i++) {
+
+    cal.flat[i] = +document.getElementById("f" + i).value;
+    cal.bent[i] = +document.getElementById("be" + i).value;
+
+    mcal.r[i] = +document.getElementById("mr" + i).value;
+    mcal.p[i] = +document.getElementById("mp" + i).value;
+  }
+}
+
+function flashEl(el) {
+
+  el.classList.remove('flash');
+
+  void el.offsetWidth;
+
+  el.classList.add('flash');
+}
+
+function setText(id, val) {
+
+  const el = document.getElementById(id);
+
+  if (el && el.textContent !== String(val)) {
+
+    el.textContent = val;
+
+    flashEl(el);
+  }
+}
+
+function setBar(id, pct) {
+
+  const el = document.getElementById(id);
+
+  if (!el) return;
+
+  pct = Math.max(0, Math.min(100, pct));
+
+  el.style.width = pct + '%';
+
+  el.style.backgroundColor =
+    `hsl(${120 - pct * 1.2}, 80%, 50%)`;
+}
+
+function setBadge(id, bent) {
+
+  const el = document.getElementById(id);
+
+  if (!el) return;
+
+  el.className = 'badge ' + (bent ? 'on' : 'off');
+
+  el.textContent = bent ? 'BENT' : 'OPEN';
+}
+
+async function cap(mode) {
+
+  await fetch(`/cal/capture?mode=${mode}`);
+
+  initDone = false;
+
+  poll();
+}
+
+async function capMpu(dir, btn) {
+
+  btn.disabled = true;
+
+  btn.textContent = 'Capturing...';
+
+  try {
+
+    const r = await fetch('/mpu/capture?dir=' + dir);
+
+    if (!r.ok) {
+      alert('Capture failed. MPU6050 connected da balanna.');
+    }
+
+  } catch (e) {
+
+    alert('Capture failed.');
+  }
+
+  mpuInit = false;
+
+  poll();
+}
+
+async function resetMpu(btn) {
+
+  if (!window.confirm('MPU calibration eka default walata reset karanawada?')) {
+    return;
+  }
+
+  btn.disabled = true;
+
+  try {
+    await fetch('/mpu/reset');
+  } catch (e) {}
+
+  btn.disabled = false;
+
+  mpuInit = false;
+
+  poll();
+}
+
+async function saveCal() {
+
+  readInputs();
+
+  const q =
+    `/cal/save?f=${cal.flat.join(',')}` +
+    `&b=${cal.bent.join(',')}` +
+    `&mr=${mcal.r.join(',')}` +
+    `&mp=${mcal.p.join(',')}`;
+
+  await fetch(q);
+
+  alert("Calibration saved!");
+}
+
+function updateMpu(m) {
+
+  if (!mpuInit) {
+
+    mcal.r = m.ref_roll;
+    mcal.p = m.ref_pitch;
+    mcal.done = m.done;
+
+    buildMpuTable();
+  }
+
+  const conn = document.getElementById('mpuConn');
+
+  conn.className = 'badge ' + (m.ok ? 'on' : 'off');
+
+  conn.textContent = m.ok ? 'CONNECTED' : 'NOT FOUND';
+
+  document.getElementById('mroll').textContent =
+    (+m.roll).toFixed(1);
+
+  document.getElementById('mpitch').textContent =
+    (+m.pitch).toFixed(1);
+
+  document.getElementById('mdir').textContent = m.dir;
+
+  for (const n of dirs) {
+
+    document.getElementById('pad' + n)
+      .classList.toggle('act', n === m.dir);
+  }
+}
+
+async function poll() {
+
+  try {
+
+    const d = await (
+      await fetch('/data', {cache:'no-store'})
+    ).json();
+
+    const m = d.message || '--';
+
+    const msgEl = document.getElementById('msg');
+
+    if (m !== lastMsg) {
+
+      msgEl.textContent = m;
+
+      msgEl.classList.remove('pop');
+
+      void msgEl.offsetWidth;
+
+      msgEl.classList.add('pop');
+
+      lastMsg = m;
+    }
+
+    const mq = document.getElementById('mqttConn');
+
+    mq.className = 'badge ' + (d.mqtt ? 'on' : 'off');
+
+    mq.textContent = d.mqtt ? 'CONNECTED' : 'OFFLINE';
+
+    if (!initDone) {
+
+      cal.flat = d.cal.flat;
+      cal.bent = d.cal.bent;
+
+      buildTable();
+    }
+
+    for (let i = 0; i < 5; i++) {
+
+      setText('raw' + i, d.raw[i]);
+
+      setText('pct' + i, d.pct[i] + '%');
+
+      setBar('bar' + i, d.pct[i]);
+
+      setBadge('b' + i, d.bent[i]);
+    }
+
+    if (d.mpu) {
+      updateMpu(d.mpu);
+    }
+
+  } catch (e) {}
+}
+
+setInterval(poll, 300);
+
+poll();
+
+</script>
+</body>
+</html>
+)rawliteral";
+
+// ================= JSON HELPERS =================
+
+String intArrJson(const int arr[5]) {
+
+  String s = "[";
+
+  for (int i = 0; i < 5; i++) {
+
+    s += String(arr[i]);
+
+    if (i < 4) s += ",";
+  }
+
+  return s + "]";
+}
+
+String floatArrJson(const float arr[5]) {
+
+  String s = "[";
+
+  for (int i = 0; i < 5; i++) {
+
+    s += String(arr[i], 2);
+
+    if (i < 4) s += ",";
+  }
+
+  return s + "]";
+}
+
+String boolArrJson(const bool arr[5]) {
+
+  String s = "[";
+
+  for (int i = 0; i < 5; i++) {
+
+    s += arr[i] ? "1" : "0";
+
+    if (i < 4) s += ",";
+  }
+
+  return s + "]";
+}
+
+// ================= WEB HANDLERS =================
+
+void handleRoot() {
+
+  server.send_P(200, "text/html", INDEX_HTML);
+}
+
+void handleCalCapture() {
+
+  String mode = server.arg("mode");
+
+  for (int i = 0; i < NUM_FINGERS; i++) {
+
+    int v = readFlexAveraged(FLEX_PINS[i], 30);
+
+    if (mode == "flat") {
+      FLAT_ADC[i] = v;
+    }
+    else if (mode == "bent") {
+      BENT_ADC[i] = v;
+    }
+  }
+
+  saveCalibrationNVS();
+
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleMpuCapture() {
+
+  int idx = dirIndexFromName(server.arg("dir"));
+
+  if (idx < 0) {
+
+    server.send(
+      400,
+      "application/json",
+      "{\"ok\":false,\"error\":\"bad dir\"}"
+    );
+
+    return;
+  }
+
+  if (!captureMpuReference(idx)) {
+
+    server.send(
+      500,
+      "application/json",
+      "{\"ok\":false,\"error\":\"mpu not connected\"}"
+    );
+
+    return;
+  }
+
+  String j =
+    "{\"ok\":true,\"dir\":\"" +
+    String(DIR_NAMES[idx]) +
+    "\",\"roll\":" +
+    String(mpuRefRoll[idx], 2) +
+    ",\"pitch\":" +
+    String(mpuRefPitch[idx], 2) +
+    "}";
+
+  server.send(200, "application/json", j);
+}
+
+void handleMpuReset() {
+
+  resetMpuReferences();
+
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleCalSave() {
+
+  if (server.hasArg("f")) {
+    parseIntCsv(server.arg("f"), FLAT_ADC);
+  }
+
+  if (server.hasArg("b")) {
+    parseIntCsv(server.arg("b"), BENT_ADC);
+  }
+
+  if (server.hasArg("mr") && server.hasArg("mp")) {
+
+    float newRoll[5];
+    float newPitch[5];
+
+    for (int i = 0; i < 5; i++) {
+
+      newRoll[i] = mpuRefRoll[i];
+      newPitch[i] = mpuRefPitch[i];
+    }
+
+    parseFloatCsv(server.arg("mr"), newRoll);
+    parseFloatCsv(server.arg("mp"), newPitch);
+
+    for (int i = 0; i < 5; i++) {
+
+      if (
+        fabsf(newRoll[i] - mpuRefRoll[i]) > 0.05f ||
+        fabsf(newPitch[i] - mpuRefPitch[i]) > 0.05f
+      ) {
+        mpuRefDone[i] = true;
+      }
+
+      mpuRefRoll[i] = newRoll[i];
+      mpuRefPitch[i] = newPitch[i];
+    }
+  }
+
+  saveCalibrationNVS();
+
+  server.send(200, "application/json", "{\"saved\":true}");
+}
+
+void handleDownloadH() {
+
+  String h = "#pragma once\n\n";
+
+  h += "static int RIGHT_FLAT_ADC[5] = {";
+  h += arrayToCsv(FLAT_ADC);
+  h += "};\n";
+
+  h += "static int RIGHT_BENT_ADC[5] = {";
+  h += arrayToCsv(BENT_ADC);
+  h += "};\n\n";
+
+  h += "// MPU6050 reference poses, order: CENTER, UP, DOWN, LEFT, RIGHT\n";
+
+  h += "static float RIGHT_MPU_REF_ROLL[5]  = {";
+  h += floatArrayToCsv(mpuRefRoll);
+  h += "};\n";
+
+  h += "static float RIGHT_MPU_REF_PITCH[5] = {";
+  h += floatArrayToCsv(mpuRefPitch);
+  h += "};\n";
+
+  server.sendHeader(
+    "Content-Disposition",
+    "attachment; filename=\"right_calibration_data.h\""
+  );
+
+  server.send(200, "text/x-c-header", h);
+}
+
+void handleDownloadJson() {
+
+  String j =
+    "{\"right_flat\":" + intArrJson(FLAT_ADC) +
+    ",\"right_bent\":" + intArrJson(BENT_ADC) +
+    ",\"mpu_order\":[\"CENTER\",\"UP\",\"DOWN\",\"LEFT\",\"RIGHT\"]" +
+    ",\"mpu_ref_roll\":" + floatArrJson(mpuRefRoll) +
+    ",\"mpu_ref_pitch\":" + floatArrJson(mpuRefPitch) +
+    "}";
+
+  server.sendHeader(
+    "Content-Disposition",
+    "attachment; filename=\"right_calibration_data.json\""
+  );
+
+  server.send(200, "application/json", j);
+}
+
+void handleData() {
+
+  String json =
+    "{\"message\":\"" + jsonEscape(rightMessage) + "\"";
+
+  json += ",\"mqtt\":" +
+          String(mqttClient.connected() ? 1 : 0);
+
+  json += ",\"raw\":" + intArrJson(latestRaw);
+
+  json += ",\"pct\":" + intArrJson(latestPercent);
+
+  json += ",\"bent\":" + boolArrJson(bentState);
+
+  json += ",\"cal\":{\"flat\":" +
+          intArrJson(FLAT_ADC) +
+          ",\"bent\":" +
+          intArrJson(BENT_ADC) +
+          "}";
+
+  json += ",\"mpu\":{\"ok\":" +
+          String(mpuConnected ? 1 : 0);
+
+  json += ",\"roll\":" + String(roll_deg, 2);
+
+  json += ",\"pitch\":" + String(pitch_deg, 2);
+
+  json += ",\"dir\":\"" + handDirection + "\"";
+
+  json += ",\"ref_roll\":" + floatArrJson(mpuRefRoll);
+
+  json += ",\"ref_pitch\":" + floatArrJson(mpuRefPitch);
+
+  json += ",\"done\":" + boolArrJson(mpuRefDone);
+
+  json += "}}";
+
+  server.send(200, "application/json", json);
+}
+
+// ================= WIFI =================
+
+void connectWiFi() {
+
+  WiFi.mode(WIFI_STA);
+
+  WiFi.setSleep(false);
+
+  WiFi.begin(ssid, password);
+
+  unsigned long start = millis();
+
+  while (
+    WiFi.status() != WL_CONNECTED &&
+    millis() - start < 20000
+  ) {
+    delay(500);
+  }
+
+  if (WiFi.status() == WL_CONNECTED) {
+
+    Serial.println(
+      "Right dashboard : http://" +
+      WiFi.localIP().toString() +
+      "/"
+    );
+  }
+}
+
+// ================= SETUP =================
+
+void setup() {
+
+  Serial.begin(115200);
+
+  delay(200);
+
+  analogReadResolution(12);
+
+  analogSetAttenuation(ADC_11db);
+
+  loadCalibrationNVS();
+
+  for (int i = 0; i < NUM_FINGERS; i++) {
+
+    int v = readFlexAveraged(FLEX_PINS[i], 20);
+
+    filteredRaw[i] = v;
+
+    latestRaw[i] = v;
+  }
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+
+  mpuConnected = initMPU6050();
+
+  connectWiFi();
+
+  ensureMqttConnected();
+
+  server.on("/", handleRoot);
+
+  server.on("/data", handleData);
+
+  server.on("/cal/capture", handleCalCapture);
+
+  server.on("/cal/save", handleCalSave);
+
+  server.on("/mpu/capture", handleMpuCapture);
+
+  server.on("/mpu/reset", handleMpuReset);
+
+  server.on("/download/h", handleDownloadH);
+
+  server.on("/download/json", handleDownloadJson);
+
+  server.begin();
+}
+
+// ================= MAIN LOOP =================
+
+void loop() {
+
+  server.handleClient();
+
+  ensureMqttConnected();
+
+  mqttClient.loop();
+
+  unsigned long now = millis();
+
+  if (now - lastSampleTime >= 50) {
+
+    lastSampleTime = now;
+
+    for (int i = 0; i < NUM_FINGERS; i++) {
+
+      int rawS = readFlexAveraged(FLEX_PINS[i], 20);
+
+      if (abs(rawS - (int)filteredRaw[i]) > NOISE_DEADBAND) {
+
+        filteredRaw[i] =
+          EMA_ALPHA * rawS +
+          (1.0f - EMA_ALPHA) * filteredRaw[i];
+      }
+
+      latestRaw[i] = (int)round(filteredRaw[i]);
+    }
+
+    if (mpuConnected) {
+      readMPU6050();
+    }
+
+    detectGestureMessage();
+  }
+
+  if (now - lastPublishTime >= PUBLISH_INTERVAL_MS) {
+
+    lastPublishTime = now;
+
+    publishState();
+  }
+}
