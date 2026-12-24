@@ -1,0 +1,655 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SignGlove Dual-Hand Dataset Collection</title>
+<style>
+:root {
+  --bg: #070b14;
+  --panel: #0f172a;
+  --panel-2: #1e293b;
+  --border: #334155;
+  --text: #f8fafc;
+  --muted: #94a3b8;
+  --accent: #38bdf8;
+  --ok: #22c55e;
+  --warn: #f59e0b;
+}
+
+* { box-sizing: border-box; }
+
+body {
+  font-family: system-ui, -apple-system, Arial, sans-serif;
+  background: radial-gradient(circle at top, #0f2942 0%, var(--bg) 60%);
+  color: var(--text);
+  margin: 0;
+  padding: 16px;
+}
+
+.wrap {
+  max-width: 1120px;
+  margin: auto;
+}
+
+.card {
+  background: rgba(15, 23, 42, 0.94);
+  border: 1px solid var(--border);
+  border-radius: 16px;
+  padding: 18px;
+  margin-bottom: 14px;
+  box-shadow: 0 18px 40px rgba(0, 0, 0, 0.4);
+}
+
+.connGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.collectGrid {
+  display: grid;
+  grid-template-columns: 110px 1fr auto auto;
+  gap: 10px;
+  align-items: end;
+}
+
+@media (max-width: 720px) {
+  .collectGrid { grid-template-columns: 1fr; }
+}
+
+.field label {
+  display: block;
+  font-size: 12px;
+  color: var(--muted);
+  margin-bottom: 4px;
+}
+
+.field input {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.msg {
+  text-align: center;
+  padding: 16px;
+  border-radius: 12px;
+  background: #052e16;
+  border: 2px solid var(--ok);
+  font-size: 32px;
+  font-weight: 800;
+  color: #4ade80;
+  margin-bottom: 10px;
+}
+
+.statusBar {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
+  align-items: center;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.statusBar b { color: var(--accent); }
+
+.badge {
+  display: inline-block;
+  padding: 2px 9px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.badge.ok { background: #16a34a; color: #fff; }
+.badge.off { background: #334155; color: #94a3b8; }
+.badge.warn { background: #78350f; color: #fde68a; }
+
+.handsGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(460px, 1fr));
+  gap: 14px;
+}
+
+h3 {
+  margin: 0 0 10px;
+  font-size: 16px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+}
+
+.row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+button {
+  background: #2563eb;
+  color: #fff;
+  border: none;
+  padding: 8px 13px;
+  border-radius: 8px;
+  cursor: pointer;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+button:hover { filter: brightness(1.12); }
+button:disabled { opacity: 0.6; cursor: wait; }
+button.sec { background: #0f766e; }
+button.warn { background: #b45309; }
+button.small { padding: 4px 8px; font-size: 11px; }
+
+.collectNote {
+  margin-top: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  display: flex;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 12px;
+  margin-bottom: 10px;
+}
+
+th, td {
+  border: 1px solid var(--border);
+  padding: 5px;
+  text-align: center;
+}
+
+th { background: var(--panel-2); }
+
+td input {
+  width: 56px;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid #475569;
+  border-radius: 5px;
+  padding: 3px;
+  text-align: center;
+  font-size: 12px;
+}
+
+.bar {
+  height: 7px;
+  min-width: 56px;
+  background: var(--bg);
+  border-radius: 6px;
+  overflow: hidden;
+  margin-top: 3px;
+}
+
+.bar > i {
+  display: block;
+  height: 100%;
+  width: 0;
+  background: var(--ok);
+}
+
+.mpuRow {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  align-items: center;
+  justify-content: space-between;
+  background: var(--panel-2);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 10px 12px;
+  font-size: 12px;
+}
+
+.pad {
+  display: grid;
+  grid-template-columns: repeat(3, 34px);
+  grid-template-rows: repeat(3, 34px);
+  gap: 4px;
+}
+
+.pad div {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 7px;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  font-size: 13px;
+  color: #64748b;
+}
+
+.pad div.blank { background: transparent; border: none; }
+.pad div.act { background: #16a34a; color: #fff; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <div class="connGrid">
+      <div class="field">
+        <label for="rightUrl">Right ESP32 URL</label>
+        <input id="rightUrl" value="http://192.168.1.51">
+      </div>
+      <div class="field">
+        <label for="leftUrl">Left ESP32 URL (Master)</label>
+        <input id="leftUrl" value="http://192.168.1.50">
+      </div>
+      <div class="field">
+        <label for="apiUrl">FastAPI Dataset URL</label>
+        <input id="apiUrl" value="http://127.0.0.1:8000">
+      </div>
+      <div class="row" style="margin:0;">
+        <button class="sec" onclick="connectAll()">Connect Both</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="msg">Dataset collection mode</div>
+    <div class="statusBar">
+      <span>Right ESP32: <span class="badge off" id="stRight">OFFLINE</span></span>
+      <span>Left ESP32: <span class="badge off" id="stLeft">OFFLINE</span></span>
+      <span>Right->Left MQTT: <span class="badge off" id="stMqtt">STALE</span></span>
+      <span>Dataset API: <span class="badge off" id="stApi">OFFLINE</span></span>
+      <span>CSV Rows: <b id="csvRows">--</b></span>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="collectGrid">
+      <div class="field">
+        <label for="collectLabel">Random Label ID (per sample)</label>
+        <input id="collectLabel" type="text" value="Assigned after collection" readonly>
+      </div>
+      <div class="field">
+        <label for="collectMsg">Message (type while bending fingers)</label>
+        <input id="collectMsg" type="text" placeholder="Enter the gesture name from data.csv">
+      </div>
+      <button class="sec" id="btnCollect" onclick="collectToDataset()">Collect to Dataset</button>
+      <button onclick="downloadDataset()">Download CSV</button>
+    </div>
+    <div class="collectNote">
+      <span id="collectStatus">Connect both gloves and enter the gesture message. A new random label ID is assigned to every sample.</span>
+      <span id="collectBentPreview">Bent: [0,0,0,0,0,0,0,0,0,0]</span>
+    </div>
+  </div>
+
+  <div class="handsGrid">
+    <div class="card" id="hand_right"></div>
+    <div class="card" id="hand_left"></div>
+  </div>
+</div>
+
+<script>
+const FINGERS = ["Pinky", "Ring", "Middle", "Index", "Thumb"];
+const DIRS = ["CENTER", "UP", "DOWN", "LEFT", "RIGHT"];
+
+const state = {
+  rightUrl: localStorage.getItem("sg_right_url") || "http://192.168.1.51",
+  leftUrl:  localStorage.getItem("sg_left_url")  || "http://192.168.1.50",
+  apiUrl:   localStorage.getItem("sg_api_url")   || "http://127.0.0.1:8000",
+  hands: {
+    right: { init: false, mpuInit: false, data: null, cal: { flat: [190,190,190,190,230], bent: [170,170,170,170,200] }, mcal: { r: [0,45,-45,0,0], p: [0,0,0,-45,45], done: [0,0,0,0,0] } },
+    left:  { init: false, mpuInit: false, data: null, cal: { flat: [190,190,190,190,230], bent: [170,170,170,170,200] }, mcal: { r: [0,45,-45,0,0], p: [0,0,0,-45,45], done: [0,0,0,0,0] } },
+  }
+};
+
+document.getElementById("rightUrl").value = state.rightUrl;
+document.getElementById("leftUrl").value = state.leftUrl;
+document.getElementById("apiUrl").value = state.apiUrl;
+
+function renderHandSkeleton(side, title) {
+  const root = document.getElementById("hand_" + side);
+  root.innerHTML = `
+    <h3>
+      <span>${title}</span>
+      <span class="badge off" id="${side}_mpuBadge">--</span>
+    </h3>
+    <div class="row">
+      <button onclick="capFlex('${side}','flat')">Capture FLAT</button>
+      <button onclick="capFlex('${side}','bent')">Capture BENT</button>
+      <button class="sec" onclick="saveCal('${side}')">Save Cal</button>
+      <button class="sec" onclick="dl('${side}','/download/h','${side}_calibration_data.h')">.h</button>
+      <button class="sec" onclick="dl('${side}','/download/json','${side}_calibration_data.json')">JSON</button>
+    </div>
+    <table>
+      <thead><tr><th>Finger</th><th>Raw</th><th>%</th><th>Bent</th><th>FLAT</th><th>BENT</th></tr></thead>
+      <tbody id="${side}_rows"></tbody>
+    </table>
+    <div class="mpuRow">
+      <div class="pad">
+        <div class="blank"></div><div id="${side}_padUP">&#9650;</div><div class="blank"></div>
+        <div id="${side}_padLEFT">&#9664;</div><div id="${side}_padCENTER">&#9679;</div><div id="${side}_padRIGHT">&#9654;</div>
+        <div class="blank"></div><div id="${side}_padDOWN">&#9660;</div><div class="blank"></div>
+      </div>
+      <div>
+        Roll: <b id="${side}_roll">0.0</b>&deg; |
+        Pitch: <b id="${side}_pitch">0.0</b>&deg; |
+        Dir: <b id="${side}_dir">CENTER</b>
+      </div>
+      <button class="warn small" onclick="resetMpu('${side}', this)">Reset MPU</button>
+    </div>
+    <table style="margin-top:8px;">
+      <thead><tr><th>Dir</th><th>Roll</th><th>Pitch</th><th>Status</th><th>Action</th></tr></thead>
+      <tbody id="${side}_mRows"></tbody>
+    </table>
+  `;
+}
+
+renderHandSkeleton("right", "Right Hand (R0..R4)");
+renderHandSkeleton("left", "Left Hand - Master (L0..L4)");
+
+function getBase(side) {
+  return side === "right" ? state.rightUrl : state.leftUrl;
+}
+
+function connectAll() {
+  state.rightUrl = document.getElementById("rightUrl").value.trim().replace(/\/+$/, "");
+  state.leftUrl  = document.getElementById("leftUrl").value.trim().replace(/\/+$/, "");
+  state.apiUrl   = document.getElementById("apiUrl").value.trim().replace(/\/+$/, "");
+  localStorage.setItem("sg_right_url", state.rightUrl);
+  localStorage.setItem("sg_left_url", state.leftUrl);
+  localStorage.setItem("sg_api_url", state.apiUrl);
+  state.hands.right.init = state.hands.right.mpuInit = false;
+  state.hands.left.init  = state.hands.left.mpuInit  = false;
+  checkApiHealth();
+  pollAll();
+}
+
+function dl(side, path, filename) {
+  fetch(getBase(side) + path)
+    .then(r => r.blob())
+    .then(blob => {
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = filename;
+      a.click();
+    });
+}
+
+function downloadDataset() {
+  window.location.href = `${state.apiUrl}/dataset/download`;
+}
+
+function readMpuFromHand(side) {
+  const m = state.hands[side]?.data?.mpu;
+  if (m) {
+    return {
+      ok: m.ok ? 1 : 0,
+      roll: Number(m.roll ?? 0),
+      pitch: Number(m.pitch ?? 0),
+      dir: String(m.dir || "CENTER"),
+    };
+  }
+  return {
+    ok: 0,
+    roll: Number(document.getElementById(`${side}_roll`)?.textContent || 0),
+    pitch: Number(document.getElementById(`${side}_pitch`)?.textContent || 0),
+    dir: String(document.getElementById(`${side}_dir`)?.textContent || "CENTER"),
+  };
+}
+
+function buildDualPayload(rightD, leftD) {
+  const raw10 = leftD?.raw_10 || [
+    ...(rightD?.raw || [0,0,0,0,0]),
+    ...(leftD?.raw  || [0,0,0,0,0]),
+  ];
+  const pct10 = leftD?.pct_10 || [
+    ...(rightD?.pct || [0,0,0,0,0]),
+    ...(leftD?.pct  || [0,0,0,0,0]),
+  ];
+  const bent10 = leftD?.bent_10 || [
+    ...(rightD?.bent || [0,0,0,0,0]).map(v => v ? 1 : 0),
+    ...(leftD?.bent  || [0,0,0,0,0]).map(v => v ? 1 : 0),
+  ];
+  const flat10 = [
+    ...(rightD?.cal?.flat || [190,190,190,190,230]),
+    ...(leftD?.cal?.flat  || [190,190,190,190,230]),
+  ];
+  const bentCal10 = [
+    ...(rightD?.cal?.bent || [170,170,170,170,200]),
+    ...(leftD?.cal?.bent  || [170,170,170,170,200]),
+  ];
+  return { raw: raw10, pct: pct10, bent: bent10, flat_adc: flat10, bent_adc: bentCal10 };
+}
+
+async function collectToDataset() {
+  const btn = document.getElementById("btnCollect");
+  const statusEl = document.getElementById("collectStatus");
+  const msgInput = document.getElementById("collectMsg");
+
+  const message = msgInput.value.trim();
+  if (!state.hands.right.data || !state.hands.left.data ||
+      document.getElementById("stRight").textContent !== "ONLINE" ||
+      document.getElementById("stLeft").textContent !== "ONLINE") {
+    statusEl.textContent = "Connect both gloves and wait for live readings before collecting.";
+    return;
+  }
+  if (!message) {
+    statusEl.textContent = "Enter a gesture message before collecting.";
+    return;
+  }
+
+  const payload = {
+    ...buildDualPayload(state.hands.right.data, state.hands.left.data),
+    message,
+    right_mpu: readMpuFromHand("right"),
+    left_mpu: readMpuFromHand("left"),
+  };
+
+  btn.disabled = true;
+  try {
+    const r = await fetch(`${state.apiUrl}/collect`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    const res = await r.json();
+    if (!r.ok) {
+      throw new Error(res.detail || `Collection failed (${r.status}).`);
+    }
+    document.getElementById("collectLabel").value = res.label;
+    document.getElementById("csvRows").textContent = res.total_rows ?? "--";
+    statusEl.textContent = `Saved to ${res.file} — label ${res.label} ("${res.message}") | R:${res.r_dir} MPU:${res.r_mpu_ok ? "OK" : "NO"} L:${res.l_dir} MPU:${res.l_mpu_ok ? "OK" : "NO"} | rows: ${res.total_rows}`;
+    await checkApiHealth();
+  } catch (e) {
+    statusEl.textContent = `Failed to save sample: ${e.message}`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function buildFlexRows(side) {
+  const h = state.hands[side];
+  let html = "";
+  for (let i = 0; i < 5; i++) {
+    html += `<tr>
+      <td>${FINGERS[i]}</td>
+      <td id="${side}_raw${i}">0</td>
+      <td><span id="${side}_pct${i}">0%</span><div class="bar"><i id="${side}_bar${i}"></i></div></td>
+      <td><span class="badge off" id="${side}_b${i}">OPEN</span></td>
+      <td><input id="${side}_f${i}" value="${h.cal.flat[i]}"></td>
+      <td><input id="${side}_be${i}" value="${h.cal.bent[i]}"></td>
+    </tr>`;
+  }
+  document.getElementById(`${side}_rows`).innerHTML = html;
+  h.init = true;
+}
+
+function buildMpuRows(side) {
+  const h = state.hands[side];
+  let html = "";
+  for (let i = 0; i < 5; i++) {
+    html += `<tr>
+      <td><b>${DIRS[i]}</b></td>
+      <td><input id="${side}_mr${i}" value="${(+h.mcal.r[i]).toFixed(1)}"></td>
+      <td><input id="${side}_mp${i}" value="${(+h.mcal.p[i]).toFixed(1)}"></td>
+      <td><span class="badge ${h.mcal.done[i] ? 'ok' : 'warn'}">${h.mcal.done[i] ? 'CAL' : 'DEF'}</span></td>
+      <td><button class="small" onclick="capMpu('${side}','${DIRS[i]}',this)">Cap</button></td>
+    </tr>`;
+  }
+  document.getElementById(`${side}_mRows`).innerHTML = html;
+  h.mpuInit = true;
+}
+
+async function capFlex(side, mode) {
+  await fetch(`${getBase(side)}/cal/capture?mode=${mode}`);
+  state.hands[side].init = false;
+  pollAll();
+}
+
+async function capMpu(side, dir, btn) {
+  btn.disabled = true;
+  try { await fetch(`${getBase(side)}/mpu/capture?dir=${dir}`); } catch (e) {}
+  btn.disabled = false;
+  state.hands[side].mpuInit = false;
+  pollAll();
+}
+
+async function resetMpu(side, btn) {
+  if (!confirm(`Reset ${side.toUpperCase()} MPU calibration?`)) return;
+  btn.disabled = true;
+  try { await fetch(`${getBase(side)}/mpu/reset`); } catch (e) {}
+  btn.disabled = false;
+  state.hands[side].mpuInit = false;
+  pollAll();
+}
+
+async function saveCal(side) {
+  const h = state.hands[side];
+  const f = [], b = [], mr = [], mp = [];
+  for (let i = 0; i < 5; i++) {
+    f.push(+document.getElementById(`${side}_f${i}`).value);
+    b.push(+document.getElementById(`${side}_be${i}`).value);
+    mr.push(+document.getElementById(`${side}_mr${i}`).value);
+    mp.push(+document.getElementById(`${side}_mp${i}`).value);
+  }
+  h.cal.flat = f; h.cal.bent = b; h.mcal.r = mr; h.mcal.p = mp;
+  await fetch(`${getBase(side)}/cal/save?f=${f.join(",")}&b=${b.join(",")}&mr=${mr.join(",")}&mp=${mp.join(",")}`);
+  alert(`${side.toUpperCase()} calibration saved!`);
+}
+
+function updateHandUI(side, d) {
+  const h = state.hands[side];
+  h.data = d;
+  if (!h.init) {
+    h.cal.flat = d.cal.flat;
+    h.cal.bent = d.cal.bent;
+    buildFlexRows(side);
+  }
+  for (let i = 0; i < 5; i++) {
+    document.getElementById(`${side}_raw${i}`).textContent = d.raw[i];
+    const pct = Math.max(0, Math.min(100, d.pct[i] || 0));
+    document.getElementById(`${side}_pct${i}`).textContent = pct + "%";
+    const bar = document.getElementById(`${side}_bar${i}`);
+    bar.style.width = pct + "%";
+    bar.style.backgroundColor = `hsl(${120 - pct * 1.2}, 80%, 50%)`;
+    const badge = document.getElementById(`${side}_b${i}`);
+    badge.className = "badge " + (d.bent[i] ? "ok" : "off");
+    badge.textContent = d.bent[i] ? "BENT" : "OPEN";
+  }
+
+  const m = d.mpu;
+  if (m) {
+    if (!h.mpuInit) {
+      h.mcal.r = m.ref_roll;
+      h.mcal.p = m.ref_pitch;
+      h.mcal.done = m.done;
+      buildMpuRows(side);
+    }
+    const mb = document.getElementById(`${side}_mpuBadge`);
+    mb.className = "badge " + (m.ok ? "ok" : "off");
+    mb.textContent = m.ok ? "MPU OK" : "NO MPU";
+    document.getElementById(`${side}_roll`).textContent = (+m.roll).toFixed(1);
+    document.getElementById(`${side}_pitch`).textContent = (+m.pitch).toFixed(1);
+    document.getElementById(`${side}_dir`).textContent = m.dir;
+    for (const dir of DIRS) {
+      document.getElementById(`${side}_pad${dir}`).classList.toggle("act", dir === m.dir);
+    }
+  }
+}
+
+async function fetchHand(side, badgeId) {
+  const el = document.getElementById(badgeId);
+  try {
+    const r = await fetch(`${getBase(side)}/data`, { cache: "no-store" });
+    if (!r.ok) throw new Error();
+    const d = await r.json();
+    el.className = "badge ok";
+    el.textContent = "ONLINE";
+    updateHandUI(side, d);
+    return d;
+  } catch (e) {
+    el.className = "badge off";
+    el.textContent = "OFFLINE";
+    return null;
+  }
+}
+
+async function checkApiHealth() {
+  const el = document.getElementById("stApi");
+  try {
+    const [hr, sr] = await Promise.all([
+      fetch(`${state.apiUrl}/health`, { cache: "no-store" }),
+      fetch(`${state.apiUrl}/dataset/stats`, { cache: "no-store" }),
+    ]);
+    const h = await hr.json();
+    const s = await sr.json();
+    el.className = "badge ok";
+    el.textContent = "ONLINE";
+    if (typeof s.rows === "number") {
+      const sourceCounts = Object.fromEntries((s.sources || []).map(({ source, count }) => [source, count]));
+      document.getElementById("csvRows").textContent =
+        `${s.rows} (${sourceCounts.real || 0} real, ${sourceCounts.synthetic || 0} synthetic)`;
+    }
+  } catch (e) {
+    el.className = "badge off";
+    el.textContent = "OFFLINE";
+  }
+}
+
+async function pollAll() {
+  const [rightD, leftD] = await Promise.all([
+    fetchHand("right", "stRight"),
+    fetchHand("left", "stLeft"),
+  ]);
+
+  const mqttBadge = document.getElementById("stMqtt");
+  if (leftD && leftD.right_fresh) {
+    mqttBadge.className = "badge ok";
+    mqttBadge.textContent = `LIVE (${leftD.right_dir})`;
+  } else {
+    mqttBadge.className = "badge warn";
+    mqttBadge.textContent = "STALE";
+  }
+
+  if (rightD || leftD) {
+    const bent10 = buildDualPayload(rightD, leftD).bent;
+    const rMpu = readMpuFromHand("right");
+    const lMpu = readMpuFromHand("left");
+    document.getElementById("collectBentPreview").textContent =
+      `Bent: [${bent10.join(",")}] | R:${rMpu.dir} (${rMpu.roll.toFixed(1)},${rMpu.pitch.toFixed(1)}) | L:${lMpu.dir} (${lMpu.roll.toFixed(1)},${lMpu.pitch.toFixed(1)})`;
+  }
+}
+
+checkApiHealth();
+setInterval(pollAll, 350);
+pollAll();
+</script>
+</body>
+</html>
