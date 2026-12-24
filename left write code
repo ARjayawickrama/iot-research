@@ -1,0 +1,1275 @@
+#include <WiFi.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <math.h>
+
+// =====================================================
+//  SIGN GLOVE - LEFT HAND (MASTER)
+//  Reads Left 5 flex sensors + MPU6050, subscribes to
+//  Right hand MQTT state (signglove/right/state), and
+//  exposes merged 10-flex + Dual MPU6050 JSON API.
+// =====================================================
+
+// ================= WIFI =================
+const char* ssid = "11C";
+const char* password = "12345678";
+
+// ================= MQTT =================
+const char* mqtt_server = "broker.hivemq.com";
+const int mqtt_port = 1883;
+const char* mqtt_client_id = "SignGlove_Left_ESP32";
+const char* TOPIC_RIGHT_STATE = "signglove/right/state";
+
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+Preferences prefs;
+
+// ================= MPU6050 =================
+const int I2C_SDA = 9;
+const int I2C_SCL = 10;
+const uint8_t MPU_ADDR = 0x68;
+
+// ================= FLEX SENSORS =================
+// Order: Pinky, Ring, Middle, Index, Thumb
+const int NUM_FINGERS = 5;
+const int FLEX_PINS[NUM_FINGERS] = {4, 5, 6, 7, 8};
+
+const char* FINGER_NAMES[NUM_FINGERS] = {
+  "Pinky", "Ring", "Middle", "Index", "Thumb"
+};
+
+int FLAT_ADC[NUM_FINGERS] = {190, 190, 190, 190, 230};
+int BENT_ADC[NUM_FINGERS] = {170, 170, 170, 170, 200};
+
+const int BENT_ON_THRESHOLD = 60;
+const int BENT_OFF_THRESHOLD = 40;
+
+// ================= FILTERS =================
+const float EMA_ALPHA = 0.20f;
+const int NOISE_DEADBAND = 2;
+const float MPU_ACC_ALPHA = 0.15f;
+const float MPU_GYRO_ALPHA = 0.15f;
+const float ACC_DEADBAND_G = 0.02f;
+const float GYRO_DEADBAND_DPS = 1.0f;
+const float DIR_SWITCH_MARGIN_DEG = 4.0f;
+
+// ================= MPU DIRECTION CALIBRATION =================
+// Order: 0=CENTER, 1=UP, 2=DOWN, 3=LEFT, 4=RIGHT
+const int NUM_DIRS = 5;
+
+const char* DIR_NAMES[NUM_DIRS] = {
+  "CENTER", "UP", "DOWN", "LEFT", "RIGHT"
+};
+
+const float DEFAULT_REF_ROLL[NUM_DIRS] = {
+  0.0f, 45.0f, -45.0f, 0.0f, 0.0f
+};
+
+const float DEFAULT_REF_PITCH[NUM_DIRS] = {
+  0.0f, 0.0f, 0.0f, -45.0f, 45.0f
+};
+
+float mpuRefRoll[NUM_DIRS] = {
+  0.0f, 45.0f, -45.0f, 0.0f, 0.0f
+};
+
+float mpuRefPitch[NUM_DIRS] = {
+  0.0f, 0.0f, 0.0f, -45.0f, 45.0f
+};
+
+bool mpuRefDone[NUM_DIRS] = {
+  false, false, false, false, false
+};
+
+// ================= SERVER & STATE =================
+WebServer server(80);
+
+int latestRaw[NUM_FINGERS] = {0};
+float filteredRaw[NUM_FINGERS] = {0};
+int latestPercent[NUM_FINGERS] = {0};
+bool bentState[NUM_FINGERS] = {false};
+
+// ================= RIGHT HAND (VIA MQTT) =================
+int rightRaw[NUM_FINGERS] = {0};
+bool rightBent[NUM_FINGERS] = {false};
+String rightDir = "CENTER";
+float rightRoll = 0.0f;
+float rightPitch = 0.0f;
+bool rightMpuOk = false;
+unsigned long lastRightMqttMs = 0;
+const unsigned long RIGHT_STALE_MS = 2500;
+
+unsigned long lastSampleTime = 0;
+unsigned long lastMqttRetry = 0;
+
+// ================= MPU STATE =================
+bool mpuConnected = false;
+bool mpuFirstSample = true;
+
+float gyroOffsetX = 0;
+float gyroOffsetY = 0;
+float gyroOffsetZ = 0;
+
+float ax_g = 0, ay_g = 0, az_g = 0;
+float gx_dps = 0, gy_dps = 0, gz_dps = 0;
+float roll_deg = 0, pitch_deg = 0;
+String handDirection = "CENTER";
+
+// ================= CORS HELPER =================
+void sendCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+// ================= HELPERS =================
+int readFlexAveraged(int pin, int samples = 25) {
+  long sum = 0;
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delayMicroseconds(120);
+  }
+  return (int)(sum / samples);
+}
+
+int flexToPercent(int rawVal, int flatVal, int bentVal) {
+  if (bentVal == flatVal) return 0;
+  long num = (long)(rawVal - flatVal) * 100L;
+  long den = (long)(bentVal - flatVal);
+  return constrain((int)(num / den), 0, 100);
+}
+
+bool updateBentHysteresis(bool prevBent, int pct) {
+  if (prevBent) return (pct > BENT_OFF_THRESHOLD);
+  return (pct >= BENT_ON_THRESHOLD);
+}
+
+void parseIntCsv(const String& s, int outArr[5]) {
+  int idx = 0, start = 0;
+  while (idx < NUM_FINGERS && start < (int)s.length()) {
+    int comma = s.indexOf(',', start);
+    String part = (comma == -1) ? s.substring(start) : s.substring(start, comma);
+    outArr[idx] = part.toInt();
+    idx++;
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+}
+
+void parseBoolCsv(const String& s, bool outArr[5]) {
+  int idx = 0, start = 0;
+  while (idx < NUM_FINGERS && start < (int)s.length()) {
+    int comma = s.indexOf(',', start);
+    String part = (comma == -1) ? s.substring(start) : s.substring(start, comma);
+    part.trim();
+    outArr[idx] = (part == "1" || part.equalsIgnoreCase("true"));
+    idx++;
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+}
+
+void parseFloatCsv(const String& s, float outArr[5]) {
+  int idx = 0, start = 0;
+  while (idx < 5 && start < (int)s.length()) {
+    int comma = s.indexOf(',', start);
+    String part = (comma == -1) ? s.substring(start) : s.substring(start, comma);
+    outArr[idx] = part.toFloat();
+    idx++;
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+}
+
+String arrayToCsv(const int arr[5]) {
+  String out = "";
+  for (int i = 0; i < 5; i++) { out += String(arr[i]); if (i < 4) out += ","; }
+  return out;
+}
+
+String floatArrayToCsv(const float arr[5]) {
+  String out = "";
+  for (int i = 0; i < 5; i++) { out += String(arr[i], 2); if (i < 4) out += ","; }
+  return out;
+}
+
+String extractJsonString(const String& payload, const String& key) {
+  String pat = "\"" + key + "\":\"";
+  int start = payload.indexOf(pat);
+  if (start < 0) return "";
+  start += pat.length();
+  int end = payload.indexOf("\"", start);
+  if (end < 0) return "";
+  return payload.substring(start, end);
+}
+
+bool extractJsonNumber(const String& payload, const String& key, float &outVal) {
+  String pat = "\"" + key + "\":";
+  int start = payload.indexOf(pat);
+  if (start < 0) return false;
+  start += pat.length();
+  while (start < (int)payload.length() && (payload[start] == ' ' || payload[start] == '\t')) start++;
+  int end = start;
+  while (end < (int)payload.length() &&
+         (isDigit(payload[end]) || payload[end] == '-' || payload[end] == '+' || payload[end] == '.')) {
+    end++;
+  }
+  if (end == start) return false;
+  outVal = payload.substring(start, end).toFloat();
+  return true;
+}
+
+void updateFingerStates() {
+  for (int i = 0; i < NUM_FINGERS; i++) {
+    int pct = flexToPercent(latestRaw[i], FLAT_ADC[i], BENT_ADC[i]);
+    latestPercent[i] = pct;
+    bentState[i] = updateBentHysteresis(bentState[i], pct);
+  }
+}
+
+// ================= NVS CALIBRATION =================
+void saveCalibrationNVS() {
+  prefs.begin("cal_lft_v2", false);
+  prefs.putBytes("flat", FLAT_ADC, sizeof(FLAT_ADC));
+  prefs.putBytes("bent", BENT_ADC, sizeof(BENT_ADC));
+  prefs.putBytes("m_roll", mpuRefRoll, sizeof(mpuRefRoll));
+  prefs.putBytes("m_pitch", mpuRefPitch, sizeof(mpuRefPitch));
+  prefs.putBytes("m_done", mpuRefDone, sizeof(mpuRefDone));
+  prefs.putBool("valid", true);
+  prefs.end();
+}
+
+void loadCalibrationNVS() {
+  prefs.begin("cal_lft_v2", true);
+  if (prefs.getBool("valid", false)) {
+    prefs.getBytes("flat", FLAT_ADC, sizeof(FLAT_ADC));
+    prefs.getBytes("bent", BENT_ADC, sizeof(BENT_ADC));
+    if (
+      prefs.getBytesLength("m_roll") == sizeof(mpuRefRoll) &&
+      prefs.getBytesLength("m_pitch") == sizeof(mpuRefPitch) &&
+      prefs.getBytesLength("m_done") == sizeof(mpuRefDone)
+    ) {
+      prefs.getBytes("m_roll", mpuRefRoll, sizeof(mpuRefRoll));
+      prefs.getBytes("m_pitch", mpuRefPitch, sizeof(mpuRefPitch));
+      prefs.getBytes("m_done", mpuRefDone, sizeof(mpuRefDone));
+    }
+    Serial.println("Left-hand calibration loaded from NVS.");
+  }
+  prefs.end();
+}
+
+// ================= MPU6050 =================
+bool readRawMPU(int16_t &rawAx, int16_t &rawAy, int16_t &rawAz,
+                int16_t &rawGx, int16_t &rawGy, int16_t &rawGz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)MPU_ADDR, 14, true) < 14) return false;
+
+  rawAx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAz = (int16_t)((Wire.read() << 8) | Wire.read());
+  Wire.read(); Wire.read();
+  rawGx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGz = (int16_t)((Wire.read() << 8) | Wire.read());
+  return true;
+}
+
+void calibrateGyro(int samples = 100) {
+  long sumGx = 0, sumGy = 0, sumGz = 0;
+  int valid = 0;
+  int16_t ax, ay, az, gx, gy, gz;
+  for (int i = 0; i < samples; i++) {
+    if (readRawMPU(ax, ay, az, gx, gy, gz)) {
+      sumGx += gx; sumGy += gy; sumGz += gz;
+      valid++;
+    }
+    delay(5);
+  }
+  if (valid > 0) {
+    gyroOffsetX = (sumGx / (float)valid) / 131.0f;
+    gyroOffsetY = (sumGy / (float)valid) / 131.0f;
+    gyroOffsetZ = (sumGz / (float)valid) / 131.0f;
+  }
+}
+
+bool initMPU6050() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  if (Wire.endTransmission(true) != 0) return false;
+  delay(50);
+
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x1A); Wire.write(0x04); Wire.endTransmission(true);
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x1C); Wire.write(0x00); Wire.endTransmission(true);
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x1B); Wire.write(0x00); Wire.endTransmission(true);
+
+  mpuFirstSample = true;
+  calibrateGyro(100);
+  return true;
+}
+
+float angDiff(float a, float b) {
+  float d = fmodf(a - b, 360.0f);
+  if (d > 180.0f) d -= 360.0f;
+  if (d < -180.0f) d += 360.0f;
+  return d;
+}
+
+void detectDirection() {
+  int best = 0, cur = -1;
+  float bestD = 1e9f, curD = 1e9f;
+
+  for (int i = 0; i < NUM_DIRS; i++) {
+    float dr = angDiff(roll_deg, mpuRefRoll[i]);
+    float dp = angDiff(pitch_deg, mpuRefPitch[i]);
+    float d = sqrtf(dr * dr + dp * dp);
+    if (d < bestD) { bestD = d; best = i; }
+    if (handDirection == DIR_NAMES[i]) { cur = i; curD = d; }
+  }
+
+  if (cur < 0 || bestD + DIR_SWITCH_MARGIN_DEG < curD) {
+    handDirection = DIR_NAMES[best];
+  }
+}
+
+void readMPU6050() {
+  int16_t rawAx, rawAy, rawAz, rawGx, rawGy, rawGz;
+  if (!readRawMPU(rawAx, rawAy, rawAz, rawGx, rawGy, rawGz)) {
+    mpuConnected = false;
+    return;
+  }
+  mpuConnected = true;
+
+  float instAx = rawAx / 16384.0f;
+  float instAy = rawAy / 16384.0f;
+  float instAz = rawAz / 16384.0f;
+  float instGx = (rawGx / 131.0f) - gyroOffsetX;
+  float instGy = (rawGy / 131.0f) - gyroOffsetY;
+  float instGz = (rawGz / 131.0f) - gyroOffsetZ;
+
+  if (mpuFirstSample) {
+    ax_g = instAx; ay_g = instAy; az_g = instAz;
+    gx_dps = 0; gy_dps = 0; gz_dps = 0;
+    mpuFirstSample = false;
+  } else {
+    if (fabs(instAx - ax_g) >= ACC_DEADBAND_G) ax_g = MPU_ACC_ALPHA * instAx + (1 - MPU_ACC_ALPHA) * ax_g;
+    if (fabs(instAy - ay_g) >= ACC_DEADBAND_G) ay_g = MPU_ACC_ALPHA * instAy + (1 - MPU_ACC_ALPHA) * ay_g;
+    if (fabs(instAz - az_g) >= ACC_DEADBAND_G) az_g = MPU_ACC_ALPHA * instAz + (1 - MPU_ACC_ALPHA) * az_g;
+
+    float cleanGx = (fabs(instGx) < GYRO_DEADBAND_DPS) ? 0 : instGx;
+    float cleanGy = (fabs(instGy) < GYRO_DEADBAND_DPS) ? 0 : instGy;
+    float cleanGz = (fabs(instGz) < GYRO_DEADBAND_DPS) ? 0 : instGz;
+
+    gx_dps = MPU_GYRO_ALPHA * cleanGx + (1 - MPU_GYRO_ALPHA) * gx_dps;
+    gy_dps = MPU_GYRO_ALPHA * cleanGy + (1 - MPU_GYRO_ALPHA) * gy_dps;
+    gz_dps = MPU_GYRO_ALPHA * cleanGz + (1 - MPU_GYRO_ALPHA) * gz_dps;
+  }
+
+  float denom = sqrt(ay_g * ay_g + az_g * az_g);
+  if (denom >= 0.0001f) {
+    roll_deg = atan2(ay_g, az_g) * 180.0f / PI;
+    pitch_deg = atan2(-ax_g, denom) * 180.0f / PI;
+    detectDirection();
+  }
+}
+
+int dirIndexFromName(const String& name) {
+  for (int i = 0; i < NUM_DIRS; i++) {
+    if (name.equalsIgnoreCase(DIR_NAMES[i])) return i;
+  }
+  return -1;
+}
+
+bool captureMpuReference(int idx) {
+  if (idx < 0 || idx >= NUM_DIRS || !mpuConnected) return false;
+  float sRollS = 0, sRollC = 0, sPitchS = 0, sPitchC = 0;
+  int n = 0;
+  for (int i = 0; i < 30; i++) {
+    readMPU6050();
+    if (mpuConnected) {
+      float rr = roll_deg * PI / 180.0f;
+      float pp = pitch_deg * PI / 180.0f;
+      sRollS += sinf(rr); sRollC += cosf(rr);
+      sPitchS += sinf(pp); sPitchC += cosf(pp);
+      n++;
+    }
+    delay(20);
+  }
+  if (n == 0) return false;
+  mpuRefRoll[idx] = atan2f(sRollS, sRollC) * 180.0f / PI;
+  mpuRefPitch[idx] = atan2f(sPitchS, sPitchC) * 180.0f / PI;
+  mpuRefDone[idx] = true;
+  saveCalibrationNVS();
+  return true;
+}
+
+void resetMpuReferences() {
+  for (int i = 0; i < NUM_DIRS; i++) {
+    mpuRefRoll[i] = DEFAULT_REF_ROLL[i];
+    mpuRefPitch[i] = DEFAULT_REF_PITCH[i];
+    mpuRefDone[i] = false;
+  }
+  saveCalibrationNVS();
+}
+
+// ================= MQTT =================
+void mqttCallback(char* topic, byte* payload, unsigned int length) {
+  if (String(topic) != TOPIC_RIGHT_STATE) return;
+  String msg;
+  msg.reserve(length + 1);
+  for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
+
+  String fCsv = extractJsonString(msg, "f");
+  String rawCsv = extractJsonString(msg, "raw");
+  String dirVal = extractJsonString(msg, "dir");
+
+  float rVal = 0.0f, pVal = 0.0f, okVal = 0.0f;
+  if (extractJsonNumber(msg, "roll", rVal)) rightRoll = rVal;
+  if (extractJsonNumber(msg, "pitch", pVal)) rightPitch = pVal;
+  if (extractJsonNumber(msg, "mpu_ok", okVal)) rightMpuOk = (okVal != 0.0f);
+
+  if (fCsv.length() > 0) parseBoolCsv(fCsv, rightBent);
+  if (rawCsv.length() > 0) parseIntCsv(rawCsv, rightRaw);
+  if (dirVal.length() > 0) {
+    rightDir = dirVal;
+    if (!extractJsonNumber(msg, "mpu_ok", okVal)) rightMpuOk = true;
+  }
+  lastRightMqttMs = millis();
+}
+
+void ensureMqttConnected() {
+  if (WiFi.status() != WL_CONNECTED || mqttClient.connected()) return;
+  unsigned long now = millis();
+  if (now - lastMqttRetry < 3000 && lastMqttRetry != 0) return;
+  lastMqttRetry = now;
+
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setBufferSize(512);
+  mqttClient.setCallback(mqttCallback);
+
+  if (mqttClient.connect(mqtt_client_id)) {
+    mqttClient.subscribe(TOPIC_RIGHT_STATE);
+  }
+}
+
+// ================= JSON HELPERS =================
+String intArr5Json(const int arr[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += String(arr[i]); if (i < 4) s += ","; }
+  return s + "]";
+}
+
+String floatArr5Json(const float arr[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += String(arr[i], 2); if (i < 4) s += ","; }
+  return s + "]";
+}
+
+String boolArr5Json(const bool arr[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += arr[i] ? "1" : "0"; if (i < 4) s += ","; }
+  return s + "]";
+}
+
+String intArr10Json(const int r[5], const int l[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += String(r[i]); s += ","; }
+  for (int i = 0; i < 5; i++) { s += String(l[i]); if (i < 4) s += ","; }
+  return s + "]";
+}
+
+String boolArr10Json(const bool r[5], const bool l[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += r[i] ? "1" : "0"; s += ","; }
+  for (int i = 0; i < 5; i++) { s += l[i] ? "1" : "0"; if (i < 4) s += ","; }
+  return s + "]";
+}
+
+// ================= API HANDLERS =================
+void handleOptions() {
+  sendCorsHeaders();
+  server.send(204);
+}
+
+void handleCalCapture() {
+  sendCorsHeaders();
+  String mode = server.arg("mode");
+  for (int i = 0; i < NUM_FINGERS; i++) {
+    int v = readFlexAveraged(FLEX_PINS[i], 30);
+    if (mode == "flat") FLAT_ADC[i] = v;
+    else if (mode == "bent") BENT_ADC[i] = v;
+  }
+  saveCalibrationNVS();
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleMpuCapture() {
+  sendCorsHeaders();
+  int idx = dirIndexFromName(server.arg("dir"));
+  if (idx < 0) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"bad dir\"}");
+    return;
+  }
+  if (!captureMpuReference(idx)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"mpu not connected\"}");
+    return;
+  }
+  String j = "{\"ok\":true,\"dir\":\"" + String(DIR_NAMES[idx]) +
+             "\",\"roll\":" + String(mpuRefRoll[idx], 2) +
+             ",\"pitch\":" + String(mpuRefPitch[idx], 2) + "}";
+  server.send(200, "application/json", j);
+}
+
+void handleMpuReset() {
+  sendCorsHeaders();
+  resetMpuReferences();
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleCalSave() {
+  sendCorsHeaders();
+  if (server.hasArg("f")) parseIntCsv(server.arg("f"), FLAT_ADC);
+  if (server.hasArg("b")) parseIntCsv(server.arg("b"), BENT_ADC);
+  if (server.hasArg("mr") && server.hasArg("mp")) {
+    float newRoll[5], newPitch[5];
+    for (int i = 0; i < 5; i++) { newRoll[i] = mpuRefRoll[i]; newPitch[i] = mpuRefPitch[i]; }
+    parseFloatCsv(server.arg("mr"), newRoll);
+    parseFloatCsv(server.arg("mp"), newPitch);
+    for (int i = 0; i < 5; i++) {
+      if (fabsf(newRoll[i] - mpuRefRoll[i]) > 0.05f || fabsf(newPitch[i] - mpuRefPitch[i]) > 0.05f) {
+        mpuRefDone[i] = true;
+      }
+      mpuRefRoll[i] = newRoll[i];
+      mpuRefPitch[i] = newPitch[i];
+    }
+  }
+  saveCalibrationNVS();
+  server.send(200, "application/json", "{\"saved\":true}");
+}
+
+void handleDownloadH() {
+  sendCorsHeaders();
+  String h = "#pragma once\n\n";
+  h += "static int LEFT_FLAT_ADC[5] = {" + arrayToCsv(FLAT_ADC) + "};\n";
+  h += "static int LEFT_BENT_ADC[5] = {" + arrayToCsv(BENT_ADC) + "};\n\n";
+  h += "// MPU6050 reference poses, order: CENTER, UP, DOWN, LEFT, RIGHT\n";
+  h += "static float LEFT_MPU_REF_ROLL[5]  = {" + floatArrayToCsv(mpuRefRoll) + "};\n";
+  h += "static float LEFT_MPU_REF_PITCH[5] = {" + floatArrayToCsv(mpuRefPitch) + "};\n";
+  server.sendHeader("Content-Disposition", "attachment; filename=\"left_calibration_data.h\"");
+  server.send(200, "text/x-c-header", h);
+}
+
+void handleDownloadJson() {
+  sendCorsHeaders();
+  String j = "{\"left_flat\":" + intArr5Json(FLAT_ADC) +
+             ",\"left_bent\":" + intArr5Json(BENT_ADC) +
+             ",\"mpu_order\":[\"CENTER\",\"UP\",\"DOWN\",\"LEFT\",\"RIGHT\"]" +
+             ",\"mpu_ref_roll\":" + floatArr5Json(mpuRefRoll) +
+             ",\"mpu_ref_pitch\":" + floatArr5Json(mpuRefPitch) + "}";
+  server.sendHeader("Content-Disposition", "attachment; filename=\"left_calibration_data.json\"");
+  server.send(200, "application/json", j);
+}
+
+void handleData() {
+  sendCorsHeaders();
+  bool rightFresh = (lastRightMqttMs > 0) && (millis() - lastRightMqttMs < RIGHT_STALE_MS);
+
+  String json = "{\"mqtt\":" + String(mqttClient.connected() ? 1 : 0);
+  json += ",\"right_fresh\":" + String(rightFresh ? 1 : 0);
+  json += ",\"right_dir\":\"" + rightDir + "\"";
+  json += ",\"right_mpu\":{\"ok\":" + String((rightFresh && rightMpuOk) ? 1 : 0);
+  json += ",\"roll\":" + String(rightRoll, 2);
+  json += ",\"pitch\":" + String(rightPitch, 2);
+  json += ",\"dir\":\"" + rightDir + "\"}";
+  json += ",\"raw\":" + intArr5Json(latestRaw);
+  json += ",\"pct\":" + intArr5Json(latestPercent);
+  json += ",\"bent\":" + boolArr5Json(bentState);
+  json += ",\"raw_10\":" + intArr10Json(rightRaw, latestRaw);
+  json += ",\"bent_10\":" + boolArr10Json(rightBent, bentState);
+  json += ",\"cal\":{\"flat\":" + intArr5Json(FLAT_ADC) + ",\"bent\":" + intArr5Json(BENT_ADC) + "}";
+  json += ",\"mpu\":{\"ok\":" + String(mpuConnected ? 1 : 0);
+  json += ",\"roll\":" + String(roll_deg, 2);
+  json += ",\"pitch\":" + String(pitch_deg, 2);
+  json += ",\"dir\":\"" + handDirection + "\"";
+  json += ",\"accel\":{\"x\":" + String(ax_g, 3) + ",\"y\":" + String(ay_g, 3) + ",\"z\":" + String(az_g, 3) + "}";
+  json += ",\"gyro\":{\"x\":" + String(gx_dps, 2) + ",\"y\":" + String(gy_dps, 2) + ",\"z\":" + String(gz_dps, 2) + "}";
+  json += ",\"ref_roll\":" + floatArr5Json(mpuRefRoll);
+  json += ",\"ref_pitch\":" + floatArr5Json(mpuRefPitch);
+  json += ",\"done\":" + boolArr5Json(mpuRefDone) + "}}";
+  server.send(200, "application/json", json);
+}
+
+// ================= WIFI =================
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(ssid, password);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) delay(500);
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("Left API base : http://" + WiFi.localIP().toString());
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  loadCalibrationNVS();
+
+  for (int i = 0; i < NUM_FINGERS; i++) {
+    int v = readFlexAveraged(FLEX_PINS[i], 20);
+    filteredRaw[i] = v;
+    latestRaw[i] = v;
+  }
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  mpuConnected = initMPU6050();
+
+  connectWiFi();
+  ensureMqttConnected();
+
+  server.on("/data", HTTP_OPTIONS, handleOptions);
+  server.on("/cal/capture", HTTP_OPTIONS, handleOptions);
+  server.on("/cal/save", HTTP_OPTIONS, handleOptions);
+  server.on("/mpu/capture", HTTP_OPTIONS, handleOptions);
+  server.on("/mpu/reset", HTTP_OPTIONS, handleOptions);
+
+  server.on("/data", handleData);
+  server.on("/cal/capture", handleCalCapture);
+  server.on("/cal/save", handleCalSave);
+  server.on("/mpu/capture", handleMpuCapture);
+  server.on("/mpu/reset", handleMpuReset);
+  server.on("/download/h", handleDownloadH);
+  server.on("/download/json", handleDownloadJson);
+
+  server.begin();
+}
+
+// ================= MAIN LOOP =================
+void loop() {
+  server.handleClient();
+  ensureMqttConnected();
+  mqttClient.loop();
+
+  unsigned long now = millis();
+  if (now - lastSampleTime >= 50) {
+    lastSampleTime = now;
+    for (int i = 0; i < NUM_FINGERS; i++) {
+      int rawS = readFlexAveraged(FLEX_PINS[i], 20);
+      if (abs(rawS - (int)filteredRaw[i]) > NOISE_DEADBAND) {
+        filteredRaw[i] = EMA_ALPHA * rawS + (1.0f - EMA_ALPHA) * filteredRaw[i];
+      }
+      latestRaw[i] = (int)round(filteredRaw[i]);
+    }
+    if (mpuConnected) readMPU6050();
+    updateFingerStates();
+  }
+}
+---------------------
+#include <WiFi.h>
+#include <WebServer.h>
+#include <PubSubClient.h>
+#include <Preferences.h>
+#include <Wire.h>
+#include <math.h>
+
+// =====================================================
+//  SIGN GLOVE - RIGHT HAND (NODE)
+//  Reads Right 5 flex sensors + MPU6050, publishes
+//  state to MQTT (signglove/right/state) including
+//  roll, pitch, dir, mpu_ok, and exposes HTTP /data
+//  + calibration endpoints (CORS enabled).
+// =====================================================
+
+// ================= WIFI =================
+const char* ssid = "11C";
+const char* password = "12345678";
+
+// ================= MQTT =================
+const char* mqtt_server = "broker.hivemq.com";
+const int mqtt_port = 1883;
+const char* mqtt_client_id = "SignGlove_Right_ESP32";
+const char* TOPIC_RIGHT_STATE = "signglove/right/state";
+
+WiFiClient espClient;
+PubSubClient mqttClient(espClient);
+Preferences prefs;
+
+// ================= MPU6050 =================
+const int I2C_SDA = 9;
+const int I2C_SCL = 10;
+const uint8_t MPU_ADDR = 0x68;
+
+// ================= FLEX SENSORS =================
+// Order: Pinky, Ring, Middle, Index, Thumb
+const int NUM_FINGERS = 5;
+const int FLEX_PINS[NUM_FINGERS] = {4, 5, 6, 7, 8};
+
+const char* FINGER_NAMES[NUM_FINGERS] = {
+  "Pinky", "Ring", "Middle", "Index", "Thumb"
+};
+
+int FLAT_ADC[NUM_FINGERS] = {190, 190, 190, 190, 230};
+int BENT_ADC[NUM_FINGERS] = {170, 170, 170, 170, 200};
+
+const int BENT_ON_THRESHOLD = 60;
+const int BENT_OFF_THRESHOLD = 40;
+
+// ================= FILTERS =================
+const float EMA_ALPHA = 0.20f;
+const int NOISE_DEADBAND = 2;
+const float MPU_ACC_ALPHA = 0.15f;
+const float MPU_GYRO_ALPHA = 0.15f;
+const float ACC_DEADBAND_G = 0.02f;
+const float GYRO_DEADBAND_DPS = 1.0f;
+const float DIR_SWITCH_MARGIN_DEG = 4.0f;
+
+// ================= MPU DIRECTION CALIBRATION =================
+// Order: 0=CENTER, 1=UP, 2=DOWN, 3=LEFT, 4=RIGHT
+const int NUM_DIRS = 5;
+
+const char* DIR_NAMES[NUM_DIRS] = {
+  "CENTER", "UP", "DOWN", "LEFT", "RIGHT"
+};
+
+const float DEFAULT_REF_ROLL[NUM_DIRS] = {
+  0.0f, 45.0f, -45.0f, 0.0f, 0.0f
+};
+
+const float DEFAULT_REF_PITCH[NUM_DIRS] = {
+  0.0f, 0.0f, 0.0f, -45.0f, 45.0f
+};
+
+float mpuRefRoll[NUM_DIRS] = {
+  0.0f, 45.0f, -45.0f, 0.0f, 0.0f
+};
+
+float mpuRefPitch[NUM_DIRS] = {
+  0.0f, 0.0f, 0.0f, -45.0f, 45.0f
+};
+
+bool mpuRefDone[NUM_DIRS] = {
+  false, false, false, false, false
+};
+
+// ================= SERVER & STATE =================
+WebServer server(80);
+
+int latestRaw[NUM_FINGERS] = {0};
+float filteredRaw[NUM_FINGERS] = {0};
+int latestPercent[NUM_FINGERS] = {0};
+bool bentState[NUM_FINGERS] = {false};
+
+unsigned long lastSampleTime = 0;
+unsigned long lastMqttPublish = 0;
+unsigned long lastMqttRetry = 0;
+const unsigned long MQTT_PUBLISH_MS = 100;
+
+// ================= MPU STATE =================
+bool mpuConnected = false;
+bool mpuFirstSample = true;
+
+float gyroOffsetX = 0;
+float gyroOffsetY = 0;
+float gyroOffsetZ = 0;
+
+float ax_g = 0, ay_g = 0, az_g = 0;
+float gx_dps = 0, gy_dps = 0, gz_dps = 0;
+float roll_deg = 0, pitch_deg = 0;
+String handDirection = "CENTER";
+
+// ================= CORS HELPER =================
+void sendCorsHeaders() {
+  server.sendHeader("Access-Control-Allow-Origin", "*");
+  server.sendHeader("Access-Control-Allow-Methods", "GET, POST, OPTIONS");
+  server.sendHeader("Access-Control-Allow-Headers", "Content-Type");
+}
+
+// ================= HELPERS =================
+int readFlexAveraged(int pin, int samples = 25) {
+  long sum = 0;
+  for (int i = 0; i < samples; i++) {
+    sum += analogRead(pin);
+    delayMicroseconds(120);
+  }
+  return (int)(sum / samples);
+}
+
+int flexToPercent(int rawVal, int flatVal, int bentVal) {
+  if (bentVal == flatVal) return 0;
+  long num = (long)(rawVal - flatVal) * 100L;
+  long den = (long)(bentVal - flatVal);
+  return constrain((int)(num / den), 0, 100);
+}
+
+bool updateBentHysteresis(bool prevBent, int pct) {
+  if (prevBent) return (pct > BENT_OFF_THRESHOLD);
+  return (pct >= BENT_ON_THRESHOLD);
+}
+
+void parseIntCsv(const String& s, int outArr[5]) {
+  int idx = 0, start = 0;
+  while (idx < NUM_FINGERS && start < (int)s.length()) {
+    int comma = s.indexOf(',', start);
+    String part = (comma == -1) ? s.substring(start) : s.substring(start, comma);
+    outArr[idx] = part.toInt();
+    idx++;
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+}
+
+void parseFloatCsv(const String& s, float outArr[5]) {
+  int idx = 0, start = 0;
+  while (idx < 5 && start < (int)s.length()) {
+    int comma = s.indexOf(',', start);
+    String part = (comma == -1) ? s.substring(start) : s.substring(start, comma);
+    outArr[idx] = part.toFloat();
+    idx++;
+    if (comma == -1) break;
+    start = comma + 1;
+  }
+}
+
+String arrayToCsv(const int arr[5]) {
+  String out = "";
+  for (int i = 0; i < 5; i++) { out += String(arr[i]); if (i < 4) out += ","; }
+  return out;
+}
+
+String floatArrayToCsv(const float arr[5]) {
+  String out = "";
+  for (int i = 0; i < 5; i++) { out += String(arr[i], 2); if (i < 4) out += ","; }
+  return out;
+}
+
+String boolCsv(const bool arr[5]) {
+  String out = "";
+  for (int i = 0; i < 5; i++) { out += arr[i] ? "1" : "0"; if (i < 4) out += ","; }
+  return out;
+}
+
+void updateFingerStates() {
+  for (int i = 0; i < NUM_FINGERS; i++) {
+    int pct = flexToPercent(latestRaw[i], FLAT_ADC[i], BENT_ADC[i]);
+    latestPercent[i] = pct;
+    bentState[i] = updateBentHysteresis(bentState[i], pct);
+  }
+}
+
+// ================= NVS CALIBRATION =================
+void saveCalibrationNVS() {
+  prefs.begin("cal_rgt_v2", false);
+  prefs.putBytes("flat", FLAT_ADC, sizeof(FLAT_ADC));
+  prefs.putBytes("bent", BENT_ADC, sizeof(BENT_ADC));
+  prefs.putBytes("m_roll", mpuRefRoll, sizeof(mpuRefRoll));
+  prefs.putBytes("m_pitch", mpuRefPitch, sizeof(mpuRefPitch));
+  prefs.putBytes("m_done", mpuRefDone, sizeof(mpuRefDone));
+  prefs.putBool("valid", true);
+  prefs.end();
+}
+
+void loadCalibrationNVS() {
+  prefs.begin("cal_rgt_v2", true);
+  if (prefs.getBool("valid", false)) {
+    prefs.getBytes("flat", FLAT_ADC, sizeof(FLAT_ADC));
+    prefs.getBytes("bent", BENT_ADC, sizeof(BENT_ADC));
+    if (
+      prefs.getBytesLength("m_roll") == sizeof(mpuRefRoll) &&
+      prefs.getBytesLength("m_pitch") == sizeof(mpuRefPitch) &&
+      prefs.getBytesLength("m_done") == sizeof(mpuRefDone)
+    ) {
+      prefs.getBytes("m_roll", mpuRefRoll, sizeof(mpuRefRoll));
+      prefs.getBytes("m_pitch", mpuRefPitch, sizeof(mpuRefPitch));
+      prefs.getBytes("m_done", mpuRefDone, sizeof(mpuRefDone));
+    }
+    Serial.println("Right-hand calibration loaded from NVS.");
+  }
+  prefs.end();
+}
+
+// ================= MPU6050 =================
+bool readRawMPU(int16_t &rawAx, int16_t &rawAy, int16_t &rawAz,
+                int16_t &rawGx, int16_t &rawGy, int16_t &rawGz) {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x3B);
+  if (Wire.endTransmission(false) != 0) return false;
+  if (Wire.requestFrom((int)MPU_ADDR, 14, true) < 14) return false;
+
+  rawAx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawAz = (int16_t)((Wire.read() << 8) | Wire.read());
+  Wire.read(); Wire.read();
+  rawGx = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGy = (int16_t)((Wire.read() << 8) | Wire.read());
+  rawGz = (int16_t)((Wire.read() << 8) | Wire.read());
+  return true;
+}
+
+void calibrateGyro(int samples = 100) {
+  long sumGx = 0, sumGy = 0, sumGz = 0;
+  int valid = 0;
+  int16_t ax, ay, az, gx, gy, gz;
+  for (int i = 0; i < samples; i++) {
+    if (readRawMPU(ax, ay, az, gx, gy, gz)) {
+      sumGx += gx; sumGy += gy; sumGz += gz;
+      valid++;
+    }
+    delay(5);
+  }
+  if (valid > 0) {
+    gyroOffsetX = (sumGx / (float)valid) / 131.0f;
+    gyroOffsetY = (sumGy / (float)valid) / 131.0f;
+    gyroOffsetZ = (sumGz / (float)valid) / 131.0f;
+  }
+}
+
+bool initMPU6050() {
+  Wire.beginTransmission(MPU_ADDR);
+  Wire.write(0x6B);
+  Wire.write(0x00);
+  if (Wire.endTransmission(true) != 0) return false;
+  delay(50);
+
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x1A); Wire.write(0x04); Wire.endTransmission(true);
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x1C); Wire.write(0x00); Wire.endTransmission(true);
+  Wire.beginTransmission(MPU_ADDR); Wire.write(0x1B); Wire.write(0x00); Wire.endTransmission(true);
+
+  mpuFirstSample = true;
+  calibrateGyro(100);
+  return true;
+}
+
+float angDiff(float a, float b) {
+  float d = fmodf(a - b, 360.0f);
+  if (d > 180.0f) d -= 360.0f;
+  if (d < -180.0f) d += 360.0f;
+  return d;
+}
+
+void detectDirection() {
+  int best = 0, cur = -1;
+  float bestD = 1e9f, curD = 1e9f;
+
+  for (int i = 0; i < NUM_DIRS; i++) {
+    float dr = angDiff(roll_deg, mpuRefRoll[i]);
+    float dp = angDiff(pitch_deg, mpuRefPitch[i]);
+    float d = sqrtf(dr * dr + dp * dp);
+    if (d < bestD) { bestD = d; best = i; }
+    if (handDirection == DIR_NAMES[i]) { cur = i; curD = d; }
+  }
+
+  if (cur < 0 || bestD + DIR_SWITCH_MARGIN_DEG < curD) {
+    handDirection = DIR_NAMES[best];
+  }
+}
+
+void readMPU6050() {
+  int16_t rawAx, rawAy, rawAz, rawGx, rawGy, rawGz;
+  if (!readRawMPU(rawAx, rawAy, rawAz, rawGx, rawGy, rawGz)) {
+    mpuConnected = false;
+    return;
+  }
+  mpuConnected = true;
+
+  float instAx = rawAx / 16384.0f;
+  float instAy = rawAy / 16384.0f;
+  float instAz = rawAz / 16384.0f;
+  float instGx = (rawGx / 131.0f) - gyroOffsetX;
+  float instGy = (rawGy / 131.0f) - gyroOffsetY;
+  float instGz = (rawGz / 131.0f) - gyroOffsetZ;
+
+  if (mpuFirstSample) {
+    ax_g = instAx; ay_g = instAy; az_g = instAz;
+    gx_dps = 0; gy_dps = 0; gz_dps = 0;
+    mpuFirstSample = false;
+  } else {
+    if (fabs(instAx - ax_g) >= ACC_DEADBAND_G) ax_g = MPU_ACC_ALPHA * instAx + (1 - MPU_ACC_ALPHA) * ax_g;
+    if (fabs(instAy - ay_g) >= ACC_DEADBAND_G) ay_g = MPU_ACC_ALPHA * instAy + (1 - MPU_ACC_ALPHA) * ay_g;
+    if (fabs(instAz - az_g) >= ACC_DEADBAND_G) az_g = MPU_ACC_ALPHA * instAz + (1 - MPU_ACC_ALPHA) * az_g;
+
+    float cleanGx = (fabs(instGx) < GYRO_DEADBAND_DPS) ? 0 : instGx;
+    float cleanGy = (fabs(instGy) < GYRO_DEADBAND_DPS) ? 0 : instGy;
+    float cleanGz = (fabs(instGz) < GYRO_DEADBAND_DPS) ? 0 : instGz;
+
+    gx_dps = MPU_GYRO_ALPHA * cleanGx + (1 - MPU_GYRO_ALPHA) * gx_dps;
+    gy_dps = MPU_GYRO_ALPHA * cleanGy + (1 - MPU_GYRO_ALPHA) * gy_dps;
+    gz_dps = MPU_GYRO_ALPHA * cleanGz + (1 - MPU_GYRO_ALPHA) * gz_dps;
+  }
+
+  float denom = sqrt(ay_g * ay_g + az_g * az_g);
+  if (denom >= 0.0001f) {
+    roll_deg = atan2(ay_g, az_g) * 180.0f / PI;
+    pitch_deg = atan2(-ax_g, denom) * 180.0f / PI;
+    detectDirection();
+  }
+}
+
+int dirIndexFromName(const String& name) {
+  for (int i = 0; i < NUM_DIRS; i++) {
+    if (name.equalsIgnoreCase(DIR_NAMES[i])) return i;
+  }
+  return -1;
+}
+
+bool captureMpuReference(int idx) {
+  if (idx < 0 || idx >= NUM_DIRS || !mpuConnected) return false;
+  float sRollS = 0, sRollC = 0, sPitchS = 0, sPitchC = 0;
+  int n = 0;
+  for (int i = 0; i < 30; i++) {
+    readMPU6050();
+    if (mpuConnected) {
+      float rr = roll_deg * PI / 180.0f;
+      float pp = pitch_deg * PI / 180.0f;
+      sRollS += sinf(rr); sRollC += cosf(rr);
+      sPitchS += sinf(pp); sPitchC += cosf(pp);
+      n++;
+    }
+    delay(20);
+  }
+  if (n == 0) return false;
+  mpuRefRoll[idx] = atan2f(sRollS, sRollC) * 180.0f / PI;
+  mpuRefPitch[idx] = atan2f(sPitchS, sPitchC) * 180.0f / PI;
+  mpuRefDone[idx] = true;
+  saveCalibrationNVS();
+  return true;
+}
+
+void resetMpuReferences() {
+  for (int i = 0; i < NUM_DIRS; i++) {
+    mpuRefRoll[i] = DEFAULT_REF_ROLL[i];
+    mpuRefPitch[i] = DEFAULT_REF_PITCH[i];
+    mpuRefDone[i] = false;
+  }
+  saveCalibrationNVS();
+}
+
+// ================= MQTT =================
+void ensureMqttConnected() {
+  if (WiFi.status() != WL_CONNECTED || mqttClient.connected()) return;
+  unsigned long now = millis();
+  if (now - lastMqttRetry < 3000 && lastMqttRetry != 0) return;
+  lastMqttRetry = now;
+
+  mqttClient.setServer(mqtt_server, mqtt_port);
+  mqttClient.setBufferSize(512);
+  mqttClient.connect(mqtt_client_id);
+}
+
+void publishRightState() {
+  if (!mqttClient.connected()) return;
+  String payload = "{\"f\":\"" + boolCsv(bentState) + "\"";
+  payload += ",\"raw\":\"" + arrayToCsv(latestRaw) + "\"";
+  payload += ",\"dir\":\"" + handDirection + "\"";
+  payload += ",\"roll\":" + String(roll_deg, 2);
+  payload += ",\"pitch\":" + String(pitch_deg, 2);
+  payload += ",\"mpu_ok\":" + String(mpuConnected ? 1 : 0) + "}";
+  mqttClient.publish(TOPIC_RIGHT_STATE, payload.c_str(), false);
+}
+
+// ================= JSON HELPERS =================
+String intArr5Json(const int arr[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += String(arr[i]); if (i < 4) s += ","; }
+  return s + "]";
+}
+
+String floatArr5Json(const float arr[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += String(arr[i], 2); if (i < 4) s += ","; }
+  return s + "]";
+}
+
+String boolArr5Json(const bool arr[5]) {
+  String s = "[";
+  for (int i = 0; i < 5; i++) { s += arr[i] ? "1" : "0"; if (i < 4) s += ","; }
+  return s + "]";
+}
+
+// ================= API HANDLERS =================
+void handleOptions() {
+  sendCorsHeaders();
+  server.send(204);
+}
+
+void handleCalCapture() {
+  sendCorsHeaders();
+  String mode = server.arg("mode");
+  for (int i = 0; i < NUM_FINGERS; i++) {
+    int v = readFlexAveraged(FLEX_PINS[i], 30);
+    if (mode == "flat") FLAT_ADC[i] = v;
+    else if (mode == "bent") BENT_ADC[i] = v;
+  }
+  saveCalibrationNVS();
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleMpuCapture() {
+  sendCorsHeaders();
+  int idx = dirIndexFromName(server.arg("dir"));
+  if (idx < 0) {
+    server.send(400, "application/json", "{\"ok\":false,\"error\":\"bad dir\"}");
+    return;
+  }
+  if (!captureMpuReference(idx)) {
+    server.send(500, "application/json", "{\"ok\":false,\"error\":\"mpu not connected\"}");
+    return;
+  }
+  String j = "{\"ok\":true,\"dir\":\"" + String(DIR_NAMES[idx]) +
+             "\",\"roll\":" + String(mpuRefRoll[idx], 2) +
+             ",\"pitch\":" + String(mpuRefPitch[idx], 2) + "}";
+  server.send(200, "application/json", j);
+}
+
+void handleMpuReset() {
+  sendCorsHeaders();
+  resetMpuReferences();
+  server.send(200, "application/json", "{\"ok\":true}");
+}
+
+void handleCalSave() {
+  sendCorsHeaders();
+  if (server.hasArg("f")) parseIntCsv(server.arg("f"), FLAT_ADC);
+  if (server.hasArg("b")) parseIntCsv(server.arg("b"), BENT_ADC);
+  if (server.hasArg("mr") && server.hasArg("mp")) {
+    float newRoll[5], newPitch[5];
+    for (int i = 0; i < 5; i++) { newRoll[i] = mpuRefRoll[i]; newPitch[i] = mpuRefPitch[i]; }
+    parseFloatCsv(server.arg("mr"), newRoll);
+    parseFloatCsv(server.arg("mp"), newPitch);
+    for (int i = 0; i < 5; i++) {
+      if (fabsf(newRoll[i] - mpuRefRoll[i]) > 0.05f || fabsf(newPitch[i] - mpuRefPitch[i]) > 0.05f) {
+        mpuRefDone[i] = true;
+      }
+      mpuRefRoll[i] = newRoll[i];
+      mpuRefPitch[i] = newPitch[i];
+    }
+  }
+  saveCalibrationNVS();
+  server.send(200, "application/json", "{\"saved\":true}");
+}
+
+void handleDownloadH() {
+  sendCorsHeaders();
+  String h = "#pragma once\n\n";
+  h += "static int RIGHT_FLAT_ADC[5] = {" + arrayToCsv(FLAT_ADC) + "};\n";
+  h += "static int RIGHT_BENT_ADC[5] = {" + arrayToCsv(BENT_ADC) + "};\n\n";
+  h += "// MPU6050 reference poses, order: CENTER, UP, DOWN, LEFT, RIGHT\n";
+  h += "static float RIGHT_MPU_REF_ROLL[5]  = {" + floatArrayToCsv(mpuRefRoll) + "};\n";
+  h += "static float RIGHT_MPU_REF_PITCH[5] = {" + floatArrayToCsv(mpuRefPitch) + "};\n";
+  server.sendHeader("Content-Disposition", "attachment; filename=\"right_calibration_data.h\"");
+  server.send(200, "text/x-c-header", h);
+}
+
+void handleDownloadJson() {
+  sendCorsHeaders();
+  String j = "{\"right_flat\":" + intArr5Json(FLAT_ADC) +
+             ",\"right_bent\":" + intArr5Json(BENT_ADC) +
+             ",\"mpu_order\":[\"CENTER\",\"UP\",\"DOWN\",\"LEFT\",\"RIGHT\"]" +
+             ",\"mpu_ref_roll\":" + floatArr5Json(mpuRefRoll) +
+             ",\"mpu_ref_pitch\":" + floatArr5Json(mpuRefPitch) + "}";
+  server.sendHeader("Content-Disposition", "attachment; filename=\"right_calibration_data.json\"");
+  server.send(200, "application/json", j);
+}
+
+void handleData() {
+  sendCorsHeaders();
+  String json = "{\"mqtt\":" + String(mqttClient.connected() ? 1 : 0);
+  json += ",\"raw\":" + intArr5Json(latestRaw);
+  json += ",\"pct\":" + intArr5Json(latestPercent);
+  json += ",\"bent\":" + boolArr5Json(bentState);
+  json += ",\"cal\":{\"flat\":" + intArr5Json(FLAT_ADC) + ",\"bent\":" + intArr5Json(BENT_ADC) + "}";
+  json += ",\"mpu\":{\"ok\":" + String(mpuConnected ? 1 : 0);
+  json += ",\"roll\":" + String(roll_deg, 2);
+  json += ",\"pitch\":" + String(pitch_deg, 2);
+  json += ",\"dir\":\"" + handDirection + "\"";
+  json += ",\"accel\":{\"x\":" + String(ax_g, 3) + ",\"y\":" + String(ay_g, 3) + ",\"z\":" + String(az_g, 3) + "}";
+  json += ",\"gyro\":{\"x\":" + String(gx_dps, 2) + ",\"y\":" + String(gy_dps, 2) + ",\"z\":" + String(gz_dps, 2) + "}";
+  json += ",\"ref_roll\":" + floatArr5Json(mpuRefRoll);
+  json += ",\"ref_pitch\":" + floatArr5Json(mpuRefPitch);
+  json += ",\"done\":" + boolArr5Json(mpuRefDone) + "}}";
+  server.send(200, "application/json", json);
+}
+
+// ================= WIFI =================
+void connectWiFi() {
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(ssid, password);
+  unsigned long start = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - start < 20000) delay(500);
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.println("Right API base : http://" + WiFi.localIP().toString());
+  }
+}
+
+// ================= SETUP =================
+void setup() {
+  Serial.begin(115200);
+  delay(200);
+  analogReadResolution(12);
+  analogSetAttenuation(ADC_11db);
+
+  loadCalibrationNVS();
+
+  for (int i = 0; i < NUM_FINGERS; i++) {
+    int v = readFlexAveraged(FLEX_PINS[i], 20);
+    filteredRaw[i] = v;
+    latestRaw[i] = v;
+  }
+
+  Wire.begin(I2C_SDA, I2C_SCL);
+  mpuConnected = initMPU6050();
+
+  connectWiFi();
+  ensureMqttConnected();
+
+  server.on("/data", HTTP_OPTIONS, handleOptions);
+  server.on("/cal/capture", HTTP_OPTIONS, handleOptions);
+  server.on("/cal/save", HTTP_OPTIONS, handleOptions);
+  server.on("/mpu/capture", HTTP_OPTIONS, handleOptions);
+  server.on("/mpu/reset", HTTP_OPTIONS, handleOptions);
+
+  server.on("/data", handleData);
+  server.on("/cal/capture", handleCalCapture);
+  server.on("/cal/save", handleCalSave);
+  server.on("/mpu/capture", handleMpuCapture);
+  server.on("/mpu/reset", handleMpuReset);
+  server.on("/download/h", handleDownloadH);
+  server.on("/download/json", handleDownloadJson);
+
+  server.begin();
+}
+
+// ================= MAIN LOOP =================
+void loop() {
+  server.handleClient();
+  ensureMqttConnected();
+  mqttClient.loop();
+
+  unsigned long now = millis();
+  if (now - lastSampleTime >= 50) {
+    lastSampleTime = now;
+    for (int i = 0; i < NUM_FINGERS; i++) {
+      int rawS = readFlexAveraged(FLEX_PINS[i], 20);
+      if (abs(rawS - (int)filteredRaw[i]) > NOISE_DEADBAND) {
+        filteredRaw[i] = EMA_ALPHA * rawS + (1.0f - EMA_ALPHA) * filteredRaw[i];
+      }
+      latestRaw[i] = (int)round(filteredRaw[i]);
+    }
+    if (mpuConnected) readMPU6050();
+    updateFingerStates();
+  }
+
+  if (now - lastMqttPublish >= MQTT_PUBLISH_MS) {
+    lastMqttPublish = now;
+    publishRightState();
+  }
+}
